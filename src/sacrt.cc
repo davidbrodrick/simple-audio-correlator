@@ -26,11 +26,8 @@
 #include <assert.h>
 #include <unistd.h>
 #include <cstring>
-
-extern "C" {
-#include <cpgplot.h>
-    int main(int argc, char *argv[]);
-}
+#include <limits>
+#include <vector>
 
 using namespace::std;
 
@@ -165,7 +162,7 @@ int main (int argc, char *argv[])
 	_graphSpan = -1;
 	while (_graphSpan==-1) {
 	  cerr << "You can enter the time span of the graph now: ";
-	  cin >> arg;
+	  if (!(cin >> arg)) usage();
 	  _graphSpan = parseTime(arg);
 	}
       } else {
@@ -178,6 +175,7 @@ int main (int argc, char *argv[])
 	i++;
       }
     } else if (arg=="-s"||arg=="-S"||arg=="-server"||arg=="--server") {
+      if (i+1>=argc || !*argv[i+1] || argv[i+1][0] == '-') usage();
       _serverNames[currserver] = argv[i+1];
       i++;
       if (!reconnectServer(currserver)) {
@@ -204,8 +202,8 @@ int main (int argc, char *argv[])
 	}
       } else {
         i++;
-	_updatePeriod = atoi(argv[i]);
-	if (_updatePeriod<0) {
+	istringstream input(argv[i]);
+	if (!(input >> _updatePeriod) || !input.eof() || _updatePeriod<0) {
 	  cerr << "ERROR: The -u argument must be followed an update interval in seconds\n";
 	  exit(1);
 	}
@@ -226,8 +224,8 @@ int main (int argc, char *argv[])
 	}
       } else {
 	i++;
-	_rescalePeriod = atoi(argv[i]);
-	if (_rescalePeriod<=0 || _rescalePeriod>1000000) {
+	istringstream input(argv[i]);
+	if (!(input >> _rescalePeriod) || !input.eof() || _rescalePeriod<=0 || _rescalePeriod>1000000) {
 	  cerr << "ERROR: The -r argument must be followed an rescale interval in seconds\n";
           cerr << "eg \"-r 30\" to rescale the graphs every 30 seconds\n";
 	  exit(1);
@@ -261,7 +259,7 @@ int main (int argc, char *argv[])
 	exit(1);
       }
       _audioServers[q] = true;
-      i += 2;
+      i++;
     } else if (arg == "-LST") {
       //Show data by telescope Local Sidereal Time
       _LST = true;
@@ -275,29 +273,30 @@ int main (int argc, char *argv[])
     timegen_t now = getAbs();
     timegen_t start = now - _graphSpan;
     cout << "Initialising data from " << _serverNames[i] << endl;
-    IntegPeriod::load(_data[i], _numData[i], now, start, *_servers[i], false);
+    if (!IntegPeriod::load(_data[i], _numData[i], start, now, *_servers[i], false)) {
+      _data[i] = NULL;
+      _numData[i] = 0;
+      _servers[i]->close();
+    }
   }
 
-  if (cpgbeg(0, "/XS", 2, 1) != 1)
-//  if (cpgbeg(0, "/tmp/graph.ps/CPS", 2, 2) != 1)
-    exit(1);
-  cpgsvp(0.05,0.95,0.1,0.9);
   PlotArea::setPopulation(2);
-  cpgsch(1.2);
-
-  processData();
-  if (_offsetGraphs) calculateOffsets();
-  drawGraphs();
+  string windowTitle = "sacrt";
+  for (int i=0; i<_numservers; ++i) {
+    windowTitle += i==0 ? " - " : ", ";
+    windowTitle += _serverNames[i];
+  }
 
   //Start main program loop
   while (true) {
-    sleep(_updatePeriod);
-    updateData();
-    purgeOldData();
     processData();
     if (_offsetGraphs) calculateOffsets();
     drawGraphs();
+    if (!PlotArea::update(windowTitle)) return 1;
     cerr << endl;
+    sleep(_updatePeriod);
+    updateData();
+    purgeOldData();
   }
 }
 
@@ -322,7 +321,10 @@ void updateData()
     int newlen = 0;
 
     cout << "Polling " << _serverNames[i] << endl;
-    IntegPeriod::load(newdata, newlen, lastdata, 0, *_servers[i], false);
+    if (!IntegPeriod::load(newdata, newlen, lastdata, 0, *_servers[i], false)) {
+      _servers[i]->close();
+      continue;
+    }
 
     if (newdata==NULL||newlen==0) {
       cerr << "Got no data from " << _serverNames[i] << endl;
@@ -405,7 +407,7 @@ void drawGraphs()
 
   PlotArea *p = PlotArea::getPlotArea(0);
   p->setTitle("(A) Raw Detected Power");
-  p->setAxisY("Power", _rxmax, 0.0, false);
+  p->setAxisY("Power", _rxmax*1.05, 0.0, false);
   if (_LST) {
     p->setAxisX("Local Sidereal Time (Hours)", 24.0, 0.0, false);
   } else {
@@ -413,24 +415,22 @@ void drawGraphs()
   }
 
   timegen_t now = getAbs();
-
+  auto hours = [now](int server, timegen_t time) {
+    return (_LST ? Abs2LST(time, _serverLong[server]) : time-now) / 3600000000.0;
+  };
 
   for (int i=0; i<_numservers; i++) {
-    if (_procDataC[i]==NULL || _numProcDataC[i]<=0) continue;
-    float tdata[_numProcDataC[i]];
-    float p1data[_numProcDataC[i]];
-    float p2data[_numProcDataC[i]];
-    for (int j=0; j<_numProcDataC[i]; j++) {
-      p1data[j] = _procDataC[i][j].power1;
-      p2data[j] = _procDataC[i][j].power2;
-      if (_LST) {
-	tdata[j] = Abs2LST(_procDataC[i][j].timeStamp, _serverLong[i])/3600000000.0;
-      } else {
-        tdata[j] = (_procDataC[i][j].timeStamp-now)/3600000000.0;
-      }
+    int count = _numProcDataC[i];
+    if (!count) continue;
+    vector<float> times(count), p1(count), p2(count);
+    for (int j=0; j<count; j++) {
+      const IntegPeriod &sample = _procDataC[i][j];
+      times[j] = hours(i, sample.timeStamp);
+      p1[j] = sample.power1;
+      p2[j] = sample.power2;
     }
-    p->plotPoints(_numProcDataC[i], tdata, p1data, 2*i+2);
-    p->plotPoints(_numProcDataC[i], tdata, p2data, 2*i+1+2);
+    p->plotPoints(count, times.data(), p1.data(), 2*i+2);
+    p->plotPoints(count, times.data(), p2.data(), 2*i+3);
   }
 
   if (_lastScale==0 || getAbs()-_lastScale>_rescalePeriod) {
@@ -450,41 +450,26 @@ void drawGraphs()
 
   p = PlotArea::getPlotArea(1);
   p->setTitle("(B) Interferometer Output");
-  p->setAxisY("Power", _xmax+_xmax/20.0, _xmin-_xmin/20.0, false);
+  p->setAxisY("Power", _xmax+_xmax/20.0, _xmin-fabs(_xmin)/20.0, false);
   if (_LST) {
-    p->setAxisX("Time (Hours)", 24.0, 0.0, false);
+    p->setAxisX("Local Sidereal Time (Hours)", 24.0, 0.0, false);
   } else {
     p->setAxisX("Time (Hours)", 0.0, -_graphSpan/3600000000.0, false);
   }
-  //Plot the raw fringe data as dots
-  for (int i=0; i<_numservers; i++) {
-      if (_procDataC[i]==NULL || _numProcDataC[i]==0) continue;
-    float tdata[_numProcDataC[i]];
-    float xdata[_numProcDataC[i]];
-    for (int j=0; j<_numProcDataC[i]; j++) {
-      xdata[j] = _procDataC[i][j].powerX;
-      if (_LST) {
-	tdata[j] = Abs2LST(_procDataC[i][j].timeStamp, _serverLong[i])/3600000000.0;
-      } else {
-        tdata[j] = (_procDataC[i][j].timeStamp-now)/3600000000.0;
+  // Draw all the raw points before overlaying the processed lines.
+  for (bool processed : {false, true}) {
+    for (int i=0; i<_numservers; i++) {
+      int count = processed ? _numProcDataF[i] : _numProcDataC[i];
+      if (!count) continue;
+      const IntegPeriod *data = processed ? _procDataF[i] : _procDataC[i];
+      vector<float> times(count), cross(count);
+      for (int j=0; j<count; j++) {
+        times[j] = hours(i, data[j].timeStamp);
+        cross[j] = data[j].powerX;
       }
+      if (processed) p->plotLine(count, times.data(), cross.data(), 2*i+3);
+      else p->plotPoints(count, times.data(), cross.data(), 2*i+2);
     }
-    p->plotPoints(_numProcDataC[i], tdata, xdata, 2*i+2);
-  }
-  //Plot the fully processed fringe data as lines
-  for (int i=0; i<_numservers; i++) {
-    if (_procDataF[i]==NULL || _numProcDataF[i]==0) continue;
-    float tdata[_numProcDataF[i]];
-    float xdata[_numProcDataF[i]];
-    for (int j=0; j<_numProcDataF[i]; j++) {
-      xdata[j] = _procDataF[i][j].powerX;
-      if (_LST) {
-	tdata[j] = Abs2LST(_procDataF[i][j].timeStamp, _serverLong[i])/3600000000.0;
-      } else {
-	tdata[j] = (_procDataF[i][j].timeStamp-now)/3600000000.0;
-      }
-    }
-    p->plotLine(_numProcDataF[i], tdata, xdata, 2*i+1+2);
   }
 }
 
@@ -511,19 +496,6 @@ bool reconnectServer(int num)
 
   SocketAddr server_addr = SocketAddr(IPaddress(server.c_str()), port);
 
-  int listening_socket = socket(AF_INET,SOCK_STREAM,0);
-  if( listening_socket < 0 )
-    CurrentNetCallback::on_error("Socket creation error");
-
-  int value = 1;
-  if( setsockopt(listening_socket, SOL_SOCKET, SO_REUSEADDR,
-		 (char*)&value, sizeof(value)) < 0 )
-    CurrentNetCallback::on_error("setsockopt SO_REUSEADDR error");
-  struct timeval tv = {10, 0};
-  if( setsockopt(listening_socket, SOL_SOCKET, SO_RCVTIMEO,
-		 (char*)&tv, sizeof(tv)) < 0 )
-    CurrentNetCallback::on_error("setsockopt SO_REUSEADDR error");
-
   if (_servers[num]->rdbuf()->connect(server_addr)!=NULL) {
       _servers[num]->rdbuf()->set_blocking_io(true);
 
@@ -536,6 +508,8 @@ bool reconnectServer(int num)
         pair_t loc;
 	*_servers[num] << "LOCATION\n";
 	*_servers[num] >> loc.c1 >> loc.c2;
+        // The next reply is line-based. Consume the end of the LOCATION line.
+        _servers[num]->ignore(numeric_limits<streamsize>::max(), '\n');
 	if (_servers[num]->fail() || _servers[num]->eof()) {
 	  cerr << "Error reading location from server\n";
 	  _servers[num]->close();
@@ -579,46 +553,23 @@ void processData()
       cerr << "GOT " << _numProcDataC[i] << " CRUDE DATA FOR " << _serverNames[i] << endl;
     }
 
-    if (i>0) {
-      if (_offsetGraphs) IntegPeriod::rescale(_procDataC[i], _numProcDataC[i],
-			   _procDataF[0], _numProcDataF[0]);
-      //Delete old fine data
-      if (_procDataF[i]!=NULL && _numProcDataF[i]!=0) {
-	delete[] _procDataF[i];
-	_procDataF[i] = NULL;
-	_numProcDataF[i] = 0;
+    delete[] _procDataF[i];
+    _procDataF[i] = NULL;
+    _numProcDataF[i] = 0;
+    if (!_numProcDataC[i]) continue;
+
+    // Only offset mode needs a filtered reference before the final pass.
+    if (_offsetGraphs) {
+      if (i==0) {
+        cleanDataFine(_procDataF[0], _numProcDataF[0], _procDataC[0], _numProcDataC[0]);
       }
-      if (_procDataC[i]!=NULL && _numProcDataC[i]>0) {
-	cleanDataFine(_procDataF[i], _numProcDataF[i],
-		      _procDataC[i], _numProcDataC[i]);
-	cerr << "GOT " << _numProcDataF[i] << "  FINE DATA FOR " << _serverNames[i] << endl;
+      if (_numProcDataF[0]>0) {
+        IntegPeriod::rescale(_procDataC[i], _numProcDataC[i],
+                             _procDataF[0], _numProcDataF[0]);
       }
-    } else {
-      //Delete old fine data
-      if (_procDataF[i]!=NULL && _numProcDataF[i]!=0) {
-	delete[] _procDataF[i];
-	_procDataF[i] = NULL;
-	_numProcDataF[i] = 0;
-      }
-      if (_procDataC[i]!=NULL && _numProcDataC[i]>0) {
-	cleanDataFine(_procDataF[i], _numProcDataF[i],
-		      _procDataC[i], _numProcDataC[i]);
-	cerr << "GOT " << _numProcDataF[i] << "  FINE DATA FOR " << _serverNames[i] << endl;
-      }
-      if (_offsetGraphs) IntegPeriod::rescale(_procDataC[i], _numProcDataC[i],
-			   _procDataF[0], _numProcDataF[0]);
-      //Delete old fine data
-      if (_procDataF[i]!=NULL && _numProcDataF[i]!=0) {
-	delete[] _procDataF[i];
-	_procDataF[i] = NULL;
-	_numProcDataF[i] = 0;
-      }
-      if (_procDataC[i]!=NULL && _numProcDataC[i]>0) {
-	cleanDataFine(_procDataF[i], _numProcDataF[i],
-		      _procDataC[i], _numProcDataC[i]);
-	cerr << "GOT " << _numProcDataF[i] << "  FINE DATA FOR " << _serverNames[i] << endl;
-      }
+      if (i==0) delete[] _procDataF[0];
     }
+    cleanDataFine(_procDataF[i], _numProcDataF[i], _procDataC[i], _numProcDataC[i]);
   }
 }
 

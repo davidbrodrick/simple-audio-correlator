@@ -1,577 +1,368 @@
+// Copyright (C) David Brodrick, CSIRO Australia Telescope National Facility
+// Distributed under the GNU General Public License, version 2.
 
-extern "C" {
-#include <cpgplot.h>
-}
-
-#include <pthread.h>
-#include <math.h>
-
-#include <stdio.h>
-#include <stdlib.h>
-#include <math.h>
-#include <unistd.h>
-#include <assert.h>
-#include <iostream>
 #include <PlotArea.h>
+#include <algorithm>
+#include <cerrno>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
-using namespace::std;
+using namespace std;
 
-//Initialise lock for static info.
-pthread_mutex_t PlotArea::theirLock;
-bool PlotArea::theirIsInit = false;
-int PlotArea::theirPopulation;
-PlotArea **PlotArea::theirPlotAreas;
+namespace {
+// One child per live application. Send complete figures through a private
+// socket, so closing a plot cannot deliver SIGPIPE to the SAC client.
+class Gnuplot {
+public:
+    ~Gnuplot() { finish(); }
 
-void PlotArea::init()
-{
-    //Lock static information
-    //    pthread_mutex_lock(&theirLock);
+    bool start(int output, bool persist, bool xwd = false) {
+        int sockets[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) < 0) {
+            perror("Cannot create gnuplot connection");
+            return false;
+        }
+        child = fork();
+        if (child == 0) {
+            close(sockets[0]);
+            if (dup2(sockets[1], STDIN_FILENO) < 0 ||
+                (output >= 0 && dup2(output, STDOUT_FILENO) < 0)) {
+                perror("Cannot redirect gnuplot I/O");
+                _exit(1);
+            }
+            close(sockets[1]);
+            if (output >= 0) close(output);
 
-    //Check if the class is already initialised
-    if (theirIsInit == false) {
-	//Now we will be!!
-	theirIsInit = true;
-
-	pthread_mutex_init(&theirLock, NULL);
-
-	//At present there are no PlotAreas.
-	theirPopulation = 0;
-
-//	cpgenv(0, MAGICN, -2, 2, 0, 1);
+            const char *checkDisplay =
+                "if (GPVAL_TERM eq 'unknown') { exit error 'No gnuplot display. "
+                "Select GNUTERM or use file output.' }";
+            if (xwd) {
+                // No native XWD terminal. Only this optional format needs
+                // ImageMagick. No user text or filenames enter the command.
+                execl("/bin/sh", "sh", "-c",
+                      "gnuplot -d | if command -v magick >/dev/null; then "
+                      "magick png:- xwd:-; else convert png:- xwd:-; fi",
+                      (char *)nullptr);
+            } else if (persist) {
+                execlp("gnuplot", "gnuplot", "-d", "-persist", "-e", checkDisplay,
+                       "-", (char *)nullptr);
+            } else if (output < 0) {
+                execlp("gnuplot", "gnuplot", "-d", "-e", checkDisplay, "-", (char *)nullptr);
+            } else {
+                execlp("gnuplot", "gnuplot", "-d", (char *)nullptr);
+            }
+            perror("Cannot start gnuplot (check PATH)");
+            _exit(127);
+        }
+        close(sockets[1]);
+        if (child < 0) {
+            perror("Cannot start gnuplot");
+            close(sockets[0]);
+            return false;
+        }
+        fd = sockets[0];
+        return true;
     }
 
-    //Release lock
-//    pthread_mutex_unlock(&theirLock);
+    bool sendFrame(const string &frame) {
+        size_t offset = 0;
+        while (offset < frame.size()) {
+            ssize_t n = send(fd, frame.data()+offset, frame.size()-offset, MSG_NOSIGNAL);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                perror("Cannot send data to gnuplot");
+                return false;
+            }
+            offset += n;
+        }
+        return true;
+    }
+
+    bool running() const { return fd >= 0; }
+
+    bool finish() {
+        if (fd < 0) return true;
+        close(fd);
+        fd = -1;
+        int status;
+        while (waitpid(child, &status, 0) < 0) {
+            if (errno == EINTR) continue;
+            perror("Cannot wait for gnuplot");
+            return false;
+        }
+        return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+
+private:
+    int fd = -1;
+    pid_t child = -1;
+};
+
+Gnuplot live;
+
+// Gnuplot single-quoted literals use doubled quotes. Keep every label on
+// one command line, even when the comment came from the command line.
+string literal(const string &text) {
+    string result = "'";
+    for (unsigned char c : text) {
+        if (c == '\'') result += '\'';
+        result += c < ' ' ? ' ' : c;
+    }
+    return result + "'";
 }
 
-PlotArea::PlotArea(int xindex, int yindex)
-:itsTitle("PlotArea"),
-itsXtitle("X Axis"),
-itsYtitle("Y Axis"),
-itsXmax(64),
-itsXmin(0),
-itsXleft(0),
-itsXright(0),
-itsXauto(true),
-itsXindex(xindex),
-itsYindex(yindex),
-itsYmax(6.0),
-itsYmin(-1.0),
-itsYtop(0),
-itsYbottom(0),
-itsYauto(true)
-{
-    //Ensure static data has been initialised
-    init();
+const char *colour(int index, bool white) {
+    static const char *dark[] = {
+        "#101721", "#ebf1fa", "#42bfaf", "#75dcff", "#ff9973", "#f9d267",
+        "#bc89fa", "#f4f7ff", "#98ce63", "#d8fa84", "#7faeff", "#ff7fad"
+    };
+    static const char *light[] = {
+        "#ffffff", "#172839", "#189684", "#1253a0", "#df6841", "#952650",
+        "#8b53be", "#162436", "#86a82b", "#40640b", "#255ba5", "#db4585"
+    };
+    if (index >= 12) index = 2 + (index-2)%10;
+    if (index < 0) index = 1;
+    return white ? light[index] : dark[index];
+}
 
-    pthread_mutex_init(&itsLock, NULL);
+string terminalFor(const string &ext) {
+    if (ext == "png" || ext == "xwd") return "pngcairo";
+    if (ext == "ps") return "postscript color solid";
+    if (ext == "pdf") return "pdfcairo";
+    if (ext == "gif" || ext == "svg") return ext;
+    return "";
+}
+} // namespace
 
+vector<PlotArea> PlotArea::panels;
+
+bool PlotArea::setPopulation(int count) {
+    if (count < 1 || count > 6) return false;
+    panels.assign(count, PlotArea());
+    return true;
+}
+
+int PlotArea::getPopulation() { return panels.size(); }
+PlotArea *PlotArea::getPlotArea(int index) { return &panels.at(index); }
+
+void PlotArea::setTitle(const string &name) { title = name; }
+
+void PlotArea::clear() {
+    series.clear();
+    contours.clear();
+    logY = false;
+}
+
+void PlotArea::setAxisX(const string &label, float max, float min, bool autoscale) {
     clear();
-
-    //cpglab(itsXtitle, itsYtitle, itsTitle);
+    xAxis = {label, min, max, autoscale};
 }
 
-
-int PlotArea::plotLine(int numpoints, float *xvals, float *yvals, int colour)
-{
-    float xmin, xmax, ymin, ymax;
-    if (itsXauto) {
-      xmin=xvals[0];
-      xmax=xvals[numpoints-1];
-    } else {
-      xmin=itsXmin;
-      xmax=itsXmax;
-    }
-
-    if (itsYauto) {
-      ymin=ymax=yvals[0];
-      for(int ii=0;ii<numpoints;ii++) {
-	if(yvals[ii]>ymax) ymax=yvals[ii];
-	if(yvals[ii]<ymin) ymin=yvals[ii];
-      }
-      float temp = ymax - ymin;
-      temp/=20;
-      ymax+=temp;   ymin-=temp;
-    } else {
-      ymin = itsYmin;
-      ymax = itsYmax;
-    }
-
-
-    //Set focus to our panel
-    cpgpanl(itsXindex, itsYindex);
-
-    cpgswin(xmin,xmax,ymin,ymax);
-    cpglab(itsXtitle,itsYtitle,itsTitle);
-    cpgbox("ABCNPST", 0, 0, "ABCNPST", 0, 0);
-
-    return pl(numpoints, xvals, yvals, colour);;
+void PlotArea::setAxisY(const string &label, float max, float min, bool autoscale) {
+    yAxis = {label, min, max, autoscale};
 }
 
-
-int PlotArea::plotLogLine(int numpoints, float *xvals, float *yvals, int colour)
-{
-    float xmin, xmax, ymin, ymax;
-    if (itsXauto) {
-      xmin=xvals[0];
-      xmax=xvals[numpoints-1];
-    } else {
-      xmin=itsXmin;
-      xmax=itsXmax;
-    }
-
-    if (itsYauto) {
-      ymin=ymax=yvals[0];
-      for(int ii=0;ii<numpoints;ii++) {
-	if(yvals[ii]>ymax) ymax=yvals[ii];
-	if(yvals[ii]<ymin) ymin=yvals[ii];
-      }
-      float temp = ymax - ymin;
-      temp/=20;
-      ymax+=temp;   ymin-=temp;
-    } else {
-      ymin = itsYmin;
-      ymax = itsYmax;
-    }
-
-    //Set focus to our panel
-    cpgpanl(itsXindex, itsYindex);
-
-    cpgswin(xmin,xmax,ymin,ymax);
-    cpglab(itsXtitle,itsYtitle,itsTitle);
-    cpgbox("ABCNPST", 0, 0, "ABCNPSTL", 0, 0);
-
-    return pl(numpoints, xvals, yvals, colour);;
+void PlotArea::addSeries(int n, const float *x, const float *y, int colour, bool lines) {
+    if (n <= 0) return;
+    series.push_back({lines && n > 1, colour, {x, x+n}, {y, y+n}});
 }
 
-
-int PlotArea::pl(int numpoints, float *xvals, float *yvals, int colour)
-{
-
-    //Lock
-    pthread_mutex_lock(&itsLock);
-
-#ifdef DEBUG
-    cout << "Drawing " << numpoints << " point line in panel ("
- 	 << itsXindex << ", " << itsYindex << ")\n";
-#endif
-
-    //Record the current colour, we will restore it
-    int col;
-    cpgqci(&col);
-    //Set the colour
-    cpgsci(colour);
-
-    cpgslw(2);
-    cpgline(numpoints, xvals, yvals);
-    cpgslw(1);
-
-    //Restore the original colour
-    cpgsci(col);
-
-    //Unlock
-    pthread_mutex_unlock(&itsLock);
-
-    return 1;
+void PlotArea::plotLine(int n, const float *x, const float *y, int colour) {
+    addSeries(n, x, y, colour, true);
 }
 
-
-int PlotArea::plotPoints(int numpoints, float *xvals, float *yvals, int colour)
-{
-    float xmin, xmax, ymin, ymax;
-    if (itsXauto) {
-      xmin=xvals[0];
-      xmax=xvals[numpoints-1];
-    } else {
-      xmin=itsXmin;
-      xmax=itsXmax;
-    }
-
-    if (itsYauto) {
-      ymin=ymax=yvals[0];
-      for(int ii=0;ii<numpoints;ii++) {
-	if(yvals[ii]>ymax) ymax=yvals[ii];
-	if(yvals[ii]<ymin) ymin=yvals[ii];
-      }
-      float temp = ymax - ymin;
-      temp/=20;
-      ymax+=temp;   ymin-=temp;
-    } else {
-      ymin = itsYmin;
-      ymax = itsYmax;
-    }
-
-    //Lock
-    pthread_mutex_lock(&itsLock);
-
-    //Set focus to our panel
-    cpgpanl(itsXindex, itsYindex);
-
-    cpgswin(xmin,xmax,ymin,ymax);
-    cpglab(itsXtitle,itsYtitle,itsTitle);
-    cpgbox("ABCNPST", 0, 0, "ABCNPST", 0, 0);
-
-    pp(numpoints, xvals, yvals, colour);
-
-    //Unlock
-    pthread_mutex_unlock(&itsLock);
-
-    return 1;
+void PlotArea::plotPoints(int n, const float *x, const float *y, int colour) {
+    addSeries(n, x, y, colour, false);
 }
 
-int PlotArea::plotLogPoints(int numpoints, float *xvals, float *yvals, int colour)
-{
-    float xmin, xmax, ymin, ymax;
-    if (itsXauto) {
-      xmin=xvals[0];
-      xmax=xvals[numpoints-1];
-    } else {
-      xmin=itsXmin;
-      xmax=itsXmax;
-    }
-
-    if (itsYauto) {
-      ymin=ymax=yvals[0];
-      for(int ii=0;ii<numpoints;ii++) {
-	if(yvals[ii]>ymax) ymax=yvals[ii];
-	if(yvals[ii]<ymin) ymin=yvals[ii];
-      }
-      float temp = ymax - ymin;
-      temp/=20;
-      ymax+=temp;   ymin-=temp;
-    } else {
-      ymin = itsYmin;
-      ymax = itsYmax;
-    }
-
-    //Lock
-    pthread_mutex_lock(&itsLock);
-
-    //Set focus to our panel
-    cpgpanl(itsXindex, itsYindex);
-
-    cpgswin(xmin,xmax,ymin,ymax);
-    cpglab(itsXtitle,itsYtitle,itsTitle);
-    cpgbox("ABCNPST", 0, 0, "ABCNPSTL", 0, 0);
-
-    pp(numpoints, xvals, yvals, colour);
-
-    //Unlock
-    pthread_mutex_unlock(&itsLock);
-
-    return 1;
+void PlotArea::plotLogLine(int n, const float *x, const float *y, int colour) {
+    logY = true;
+    plotLine(n, x, y, colour);
 }
 
-
-int PlotArea::pp(int numpoints, float *xvals, float *yvals, int colour)
-{
-#ifdef DEBUG
-    cout << "Drawing " << numpoints << " point line in panel ("
- 	 << itsXindex << ", " << itsYindex << ")\n";
-#endif
-
-    //Record the current colour, we will restore it
-    int col;
-    cpgqci(&col);
-    //Set the colour
-    cpgsci(colour);
-
-    //Set line width
-    cpgslw(5);
-    cpgpt(numpoints, xvals, yvals, -1);
-    cpgslw(1);
-
-    //Restore the original colour
-    cpgsci(col);
-
-    return 1;
+void PlotArea::plotLogPoints(int n, const float *x, const float *y, int colour) {
+    logY = true;
+    plotPoints(n, x, y, colour);
 }
-
 
 void PlotArea::drawContours(float **data, int len1, int len2,
-			    int min1, int min2, int max1, int max2,
-			    float off1, float off2, float sca1, float sca2)
-{
-  int col;
-
-  //Lock
-  pthread_mutex_lock(&itsLock);
-
-#ifdef DEBUG
-  cout << "Drawing contour plot\n";
-#endif
-
-  //cpgbbuf();
-
-  //Set focus to our panel
-  cpgpanl(itsXindex, itsYindex);
-  cpgenv(0.0, len1, 0.0, len2, 0, 1);
-  cpglab(itsXtitle,itsYtitle,itsTitle);
-  cpgbox("ABCNPST", 0, 0, "ABCNPST", 0, 0);
-  //Record the current colour, we will restore it
-  cpgqci(&col);
-
-//  int numcontours = 10;
-//  float contours[numcontours];
-//  for (int i=0; i<numcontours; i++) {
-//    contours[i]=(1/(float)numcontours)*i;
-//  }
-
-  //cpgswin(itsXmin,itsXmax,itsYmin,itsYmax);
-//  float trans[6] = {off1,sca1,0,off2,0,sca2};
-  static float trans[6] = {0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
-
-  float cdata[len1*len2];
-  for(int i=0;i<len1;i++) {
-    for(int j=0;j<len2;j++) {
-      cdata[i*len2+j] = data[i][j];
-    }
-  }
-
-  for (int i=1; i<21; i++) {
-    float alev = 0.0 + i*(2.0-0.0)/20.0;
-    int lw = (i%5 == 0) ? 3 : 1;
-    int ci = (i < 10)   ? 2 : 3;
-    int ls = (i < 10)   ? 2 : 1;
-    cpgslw(lw);
-    cpgsci(ci);
-    cpgsls(ls);
-//    cpgcont(f, nx, ny, 1, nx, 1, ny, &alev, -1, tr);
-    cpgcont(cdata,len1,len2,max1,min1,max2,min2,&alev,-1,trans);
-  }
-  cpgslw(1);
-  cpgsls(1);
-  cpgsci(1);
-
-  cerr << "Drawing "<<len1<<" "<<len2<<" "<<min1<<":"<<max1<<" "<<
-    min2<<":"<<max2<<endl;
-//  cpggray(cdata,len1,len2,max1,min1,max2,min2,2.0,-0.5,trans);
-
-  //Restore the original colour
-  cpgsci(col);
-  //Unlock
-  pthread_mutex_unlock(&itsLock);
-}
-
-int PlotArea::clear()
-{
-  int col;
-
-  //lock
-  pthread_mutex_lock(&itsLock);
-
-#ifdef DEBUG
-  cout << "Clearing panel (" << itsXindex << ", " << itsYindex << ")\n";
-#endif
-
-
-  //Change focus to our panel
-  cpgpanl(itsXindex, itsYindex);
-
-  //Record the current colour, we will restore it
-  cpgqci(&col);
-  //Set the colour
-  cpgsci(1);
-
-  //Blank the panel
-  cpgeras();
-
-  //Draw labels
-  //    cpglab(itsXtitle, itsYtitle, itsTitle);
-  //Draw box and other stuff
-  //    cpgbox("ABCNPST", 0, 0, "ABCNPST", 0, 0);
-
-  //    cpgenv(itsXmin, itsXmax, itsYmin, itsYmax, 0, 1);
-
-  //Restore the original colour
-  cpgsci(col);
-
-  //Unlock
-  pthread_mutex_unlock(&itsLock);
-
-  return 1;
-}
-
-
-bool PlotArea::setPopulation(int num)
-{
-    //Is the number valid?
-    bool status = true;
-
-    //How many panels x and how many y?
-    int xnum=1, ynum=1;
-
-    init();
-
-    //Lock static data
-    pthread_mutex_lock(&theirLock);
-
-    //Tell pgplot how many panels we want
-    switch(num) {
-    case 1:
-	break;
-    case 2:
-	ynum=2;
-	break;
-    case 3:
-        xnum=1;
-	ynum=3;
-	break;
-    case 4:
-	xnum = ynum = 2;
-        break;
-    case 5:
-    case 6:
-	xnum=3;
-        ynum=2;
-	break;
-    default:
-        assert(false);
-	status = false;
-	}
-
-    cpgsubp(1,1);
-    cpgeras();
-    //Do the actual pgplot call
-    cpgsubp(xnum,ynum);
-
-    if (num>theirPopulation) {
-	//We need to create some more PlotAreas, but
-        //first create a larger array to reference them all
-	PlotArea **newpop = new PlotArea*[num];
-
-        //Copy pointers to the old ones to the new array
-	for (int i=0; i<theirPopulation; i++) {
-	    newpop[i] = theirPlotAreas[i];
-	    int ypos = i%ynum + 1;
-	    int xpos = i/xnum + 1;
-#ifdef DEBUG
-	    cout << "Moving PlotArea to (" << xpos << ", "
-		<< ypos << ")\n";
-#endif
-
-	    newpop[i]->setPosition(xpos, ypos);
-	}
-
-	//Now create some new ones
-	for (int i=theirPopulation; i<num; i++) {
-	    int ypos = (i%ynum) + 1;
-	    int xpos = (i-ypos+1)/xnum + 1;
-
-#ifdef DEBUG
-	    cout << "Creating new PlotArea(" << xpos << ", "
-		<< ypos << ")\n";
-#endif
-	    newpop[i] = new PlotArea(xpos, ypos);
-	}
-
-        //Now make the new array the active one
-	delete[] theirPlotAreas;
-	theirPlotAreas = newpop;
-	theirPopulation = num;
-
-    }
-
-    //Unlock static data
-    pthread_mutex_unlock(&theirLock);
-
-    return status;
-}
-
-PlotArea *PlotArea::getPlotArea(int plot)
-{
-    PlotArea *p;
-
-    //Lock static data
-    pthread_mutex_lock(&theirLock);
-
-#ifdef DEBUG
-    cout << "Request for plot " << plot
-	<< ", population = " << theirPopulation << endl;
-#endif
-
-    assert(plot<theirPopulation && plot>=0);
-
-    p = theirPlotAreas[plot];
-
-    //Unlock static data
-    pthread_mutex_unlock(&theirLock);
-
-    return p;
-}
-
-
-int PlotArea::getPopulation()
-{
-    int pop;
-
-    //Lock static data
-    pthread_mutex_lock(&theirLock);
-
-    pop = theirPopulation;
-
-    //Unlock static data
-    pthread_mutex_unlock(&theirLock);
-
-    return pop;
-}
-
-bool PlotArea::setAxisX(char *title, float max, float min, bool autoscale)
-{
-    bool status = true;
-
-    //Lock
-    pthread_mutex_lock(&itsLock);
-
-    itsXtitle = title;
-    itsXmax = max;
-    itsXmin = min;
-    itsXauto = autoscale;
-
-    //Unlock
-    pthread_mutex_unlock(&itsLock);
-
+                            int min1, int min2, int max1, int max2,
+                            float off1, float off2, float sca1, float sca2) {
     clear();
-
-    return status;
+    ostringstream grid;
+    for (int i=max(0, min1); i<=min(max1, len1-1); ++i) {
+        for (int j=max(0, min2); j<=min(max2, len2-1); ++j)
+            grid << off1+i*sca1 << ' ' << off2+j*sca2 << ' ' << data[i][j] << '\n';
+        grid << '\n';
+    }
+    contours = grid.str();
 }
 
-bool PlotArea::setAxisY(char *title, float max, float min, bool autoscale)
-{
-    bool status=true;
+void PlotArea::draw(ostream &out, bool white) const {
+    const char *ink = colour(1, white);
+    out << "unset logscale\n"
+        << "set title " << literal(title) << " textcolor rgb '" << ink << "'\n";
+    if (logY) out << "set logscale y\n";
+    auto axis = [&](char name, const Axis &a) {
+        out << "set " << name << "label " << literal(a.label)
+            << " textcolor rgb '" << ink << "'\n"
+            << "set " << name << "range [";
+        if (a.autoscale || !isfinite(a.min) || !isfinite(a.max) ||
+            a.min == a.max || (logY && name == 'y' && a.min <= 0))
+            out << "*:*";
+        else
+            out << a.min << ':' << a.max;
+        out << "]\n";
+    };
+    axis('x', xAxis);
+    axis('y', yAxis);
 
-    //Lock
-    pthread_mutex_lock(&itsLock);
+    if (!contours.empty()) {
+        out << "$grid << EOD\n" << contours << "EOD\n"
+            << "set view map\nset contour base\nunset surface\n"
+            << "set cntrparam levels incremental 0.1,0.1,2\n"
+            << "splot $grid using 1:2:3 with lines\n"
+            << "set surface\nunset contour\n";
+        return;
+    }
+    if (series.empty()) {
+        // A model can still be calculating, or a receiver waiting for data.
+        out << "set multiplot next\n";
+        return;
+    }
 
-    itsYtitle = title;
-    itsYmax = max;
-    itsYmin = min;
-    itsYauto = autoscale;
-
-    //Unlock
-    pthread_mutex_unlock(&itsLock);
-
-    return status;
+    // Inline '-' input is unavailable in multiplot. Reuse named data
+    // blocks, replacing their contents on each panel and each redraw.
+    for (size_t i=0; i<series.size(); ++i) {
+        const Series &s = series[i];
+        out << "$trace" << i << " << EOD\n";
+        for (size_t j=0; j<s.x.size(); ++j)
+            out << s.x[j] << ' ' << s.y[j] << '\n';
+        out << "EOD\n";
+    }
+    out << "plot ";
+    for (size_t i=0; i<series.size(); ++i) {
+        const Series &s = series[i];
+        if (i) out << ", ";
+        out << "$trace" << i << " using 1:2 with "
+            << (s.lines ? "lines lw 1.6" : "points pt 7 ps (GPVAL_TERM eq 'x11' ? 0.75 : 0.32)")
+            << " lc rgb '" << colour(s.colour, white) << "'";
+    }
+    out << '\n';
 }
 
+string PlotArea::figure(const string &terminal, const string &comment,
+                        bool white, const string &windowTitle) {
+    const int count = getPopulation();
+    const int rows = count <= 3 ? count : 2;
+    const int cols = (count+rows-1)/rows;
+    const int width = cols == 1 ? 1100 : 1320;
+    const int height = rows == 1 ? 520 : rows == 2 ? 740 : 960;
+    const char *ink = colour(1, white);
+    const char *background = colour(0, white);
+    ostringstream out;
+    out.imbue(locale::classic());
+    out << setprecision(9);
+    if (terminal.empty() && !windowTitle.empty()) {
+        // Respect GNUTERM and the local gnuplot build's default display.
+        // Set the initial size only once so users can arrange live windows.
+        for (const char *term : {"qt", "wxt", "x11"})
+            out << "if (GPVAL_TERM eq '" << term << "') set terminal " << term
+                << " 0 title " << literal(windowTitle)
+                << " size " << width << ',' << min(800,height)
+                << " noenhanced background '" << background << "' noraise\n";
+    } else if (!terminal.empty()) {
+        out << "set terminal " << terminal;
+        if (terminal == "pdfcairo")
+            out << " size " << width/100.0 << "in," << height/100.0 << "in";
+        else if (terminal.find("postscript") == string::npos)
+            out << " size " << width << ',' << height;
+        out << " noenhanced background '" << background << "'\n";
+    }
 
-void PlotArea::setPosition(int xindex, int yindex)
-{
-    assert(xindex>0 && yindex>0);
-
-    pthread_mutex_lock(&itsLock);
-
-    itsXindex = xindex;
-    itsYindex = yindex;
-
-    pthread_mutex_unlock(&itsLock);
+    out << "unset key\nset border lc rgb '" << ink << "'\n"
+        << "set tics out nomirror textcolor rgb '" << ink << "'\n"
+        << "set grid back lc rgb '" << (white ? "#dce3ea" : "#31404f") << "'\n";
+    if (count > 1) out << "set lmargin 14\nset rmargin 3\n";
+    out << "set multiplot layout " << rows << ',' << cols << " columnsfirst";
+    if (!comment.empty())
+        out << " title " << literal(comment) << " textcolor rgb '" << ink << "'";
+    out << '\n';
+    // Some X11 drivers ignore the terminal background. Paint the canvas
+    // once per frame, including any caption it would otherwise cover.
+    bool paint = terminal.empty();
+    for (const PlotArea &panel : panels) {
+        const bool first = paint && (!panel.series.empty() || !panel.contours.empty());
+        if (first) {
+            out << "if (GPVAL_TERM eq 'x11') set object 1 rect from screen 0,0 "
+                   "to screen 1,1 behind fc rgb '" << background << "' fs solid 1 noborder\n";
+            if (!comment.empty())
+                out << "if (GPVAL_TERM eq 'x11') set label 1 " << literal(comment)
+                    << " at screen 0.5,0.98 center tc rgb '" << ink << "'\n";
+        }
+        panel.draw(out, white);
+        if (first) {
+            out << "if (GPVAL_TERM eq 'x11') unset object 1\n";
+            if (!comment.empty()) out << "if (GPVAL_TERM eq 'x11') unset label 1\n";
+            paint = false;
+        }
+    }
+    out << "unset multiplot\n";
+    return out.str();
 }
 
-void PlotArea::setTitle(char *title)
-{
-    pthread_mutex_lock(&itsLock);
+bool PlotArea::update(const string &windowTitle) {
+    if (panels.empty()) return false;
+    bool first = !live.running();
+    if (first && !live.start(-1, false)) return false;
+    return live.sendFrame(figure("", "", false, first ? windowTitle : ""));
+}
 
-    itsTitle = title;
+bool PlotArea::finishLive() { return live.finish(); }
 
-    pthread_mutex_unlock(&itsLock);
+bool PlotArea::render(const string &filename, const string &comment, bool white,
+                      const string &windowTitle) {
+    if (panels.empty()) return false;
+    size_t dot = filename.find_last_of('.');
+    string ext = dot == string::npos ? "" : filename.substr(dot+1);
+    for (char &c : ext) c = tolower(static_cast<unsigned char>(c));
+    const string terminal = terminalFor(ext);
+    if (!filename.empty() && terminal.empty()) {
+        cerr << "Unsupported plot filename '" << filename
+             << "'. Use .png, .ps, .pdf, .svg, .gif or .xwd.\n";
+        return false;
+    }
+    // gnuplot writes to stdout. Never interpolate paths into its commands.
+    // Commit a file only after the entire figure was successfully rendered.
+    string temporary = filename + ".XXXXXX";
+    int output = -1;
+    if (!filename.empty()) {
+        output = mkstemp(&temporary[0]);
+        if (output < 0) {
+            perror(filename.c_str());
+            return false;
+        }
+    }
+    Gnuplot gp;
+    bool ok = gp.start(output, filename.empty(), ext == "xwd");
+    if (ok) ok = gp.sendFrame(figure(terminal, comment, white, windowTitle));
+    if (!gp.finish()) ok = false;
+    if (output >= 0) {
+        if (lseek(output, 0, SEEK_END) <= 0) ok = false;
+        if (close(output) < 0) ok = false;
+        if (ok && rename(temporary.c_str(), filename.c_str()) < 0) {
+            perror(filename.c_str());
+            ok = false;
+        }
+        if (!ok) unlink(temporary.c_str());
+    }
+    if (!ok) cerr << "gnuplot could not render the figure\n";
+    return ok;
 }

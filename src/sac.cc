@@ -86,7 +86,6 @@ int main(int argc, char *argv[])
     Buf<IntegPeriod*> *audiobuf = new Buf<IntegPeriod*>(30);
     //Start audio thread with specified parameters
     initAudio(theconfig, audiobuf);
-    //initAudio(0, _samprate, _integperiod, audiobuf); //Null input source
     //Start the data processing (correlator) thread
     initProcessor(theconfig, audiobuf, store, rawstore);
   }
@@ -105,20 +104,18 @@ int main(int argc, char *argv[])
 //Start the audio thread
 void initAudio(ConfigFile &config, Buf<IntegPeriod*> *sink)
 {
-  //Create the AudioSource
-  AudioSource *aud = new AudioSource(config.getAudioDev().c_str(), sink);
-  //Configure for stereo operation, even if only using 1 channel...
-  aud->setChannels(2);
-  //Configure sampling rate
-  aud->setSampRate(config.getSampRate());
-  //Configure integration period (length of each audio output block)
-  aud->setIntegPeriod(config.getIntegTime());
-  //Ensure everything worked
+  AudioSource *aud = new AudioSource(config.getAudioDev().c_str(), sink,
+                                    config.getSampRate(), config.getIntegTime());
   if (!aud->isValid()) {
-    cerr << "Could not configure audio device, exiting\n";
+    delete aud;
     exit(1);
   }
-  //Print a reassuring message to the user
+  if (config.getSampRate() != aud->getSampRate()) {
+    cerr << "Requested " << config.getSampRate() << " Hz, ALSA selected "
+         << aud->getSampRate() << " Hz\n";
+    // RAW-BETWEEN clients need the actual sample rate.
+    config.setSampRate(aud->getSampRate());
+  }
   cerr << config.getAudioDev() << " configured: " << aud->getSampRate()
     << " Hz, " << config.getIntegTime() << " ms integration\n";
   //Start the AudioSource

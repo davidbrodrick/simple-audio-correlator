@@ -17,31 +17,14 @@
 #include <TimeCoord.h>
 #include <iostream>
 #include <stdlib.h>
-#include <sstream>
+#include <string>
+#include <vector>
 #include <iomanip>
 #include <time.h>
 #include <sys/time.h>
 #include <math.h>
-#include <assert.h>
-#include <cstring>
-
-extern "C" {
-#include <cpgplot.h>
-    int main(int argc, char *argv[]);
-}
 
 using namespace::std;
-
-//Different ways we can output the graph.
-typedef enum displayT {
-  screen,
-  postscript,
-  png,
-  dump
-} displayT;
-
-displayT _display = screen; //Output device to display data to
-char *_savefile = NULL; //File to write any output graphs to (if not screen)
 
 int _numfiles = 0; //Number of different data, baselines, systems, etc
 IntegPeriod **_data = NULL; //Pointers to the data from each file
@@ -51,9 +34,6 @@ Site **_sites = NULL; //Pointers to the info about receiving stations
 int _numsources = 0;
 ExtendedSource **_sources = NULL;
 
-//Buffer of the response of each system to each source
-IntegPeriod ***_cache = NULL;
-
 //Print a much needed error message and exit
 void usage();
 
@@ -62,141 +42,79 @@ ExtendedSource *replaceSource(int srcnum,
 			      float maxdec, float mindec, int numdec,
 			      bool useheuristics=false);
 
+// Replace only the selected pair of panels, keeping observations across fits.
+static void plotVisibilities(IntegPeriod **data, bool model)
+{
+  PlotArea *amplitudes = PlotArea::getPlotArea(model ? 2 : 0);
+  PlotArea *phases = PlotArea::getPlotArea(model ? 3 : 1);
+  amplitudes->setTitle(model ? "Modelled Amplitudes" : "Observed Amplitudes");
+  amplitudes->setAxisY("Amplitude", 50000, 0, false);
+  amplitudes->setAxisX("Time (Hours)", 24, 0, false);
+  phases->setTitle(model ? "Modelled Phases" : "Observed Phases");
+  phases->setAxisY("Phase", PI, -PI, false);
+  phases->setAxisX("Time (Hours)", 24, 0, false);
+
+  for (int sys=0; sys<_numfiles; sys++) {
+    int count = _numdata[sys];
+    vector<float> times(count), amplitude(count), phase(count);
+    for (int i=0; i<count; i++) {
+      times[i] = data[sys][i].timeStamp/3600000000.0f;
+      amplitude[i] = data[sys][i].amplitude;
+      phase[i] = data[sys][i].phase;
+    }
+    amplitudes->plotPoints(count, times.data(), amplitude.data(), 3+sys);
+    phases->plotPoints(count, times.data(), phase.data(), 3+sys);
+  }
+  if (!PlotArea::update("sacmodel")) exit(1);
+}
+
 /////////////////////////////////////////////////////////////////
 int main (int argc, char *argv[])
 {
-  if (argc==1) usage();
-
-  //Loop through command line arguments and count number of file args
-  for (int i=1; i<argc; i++) {
-    if (strcmp(argv[i], "-F")==0) _numfiles++;
-    else if (strcmp(argv[i], "-f")==0) _numfiles++;
-    else if (strcmp(argv[i], "-file")==0) _numfiles++;
-    else if (strcmp(argv[i], "--file")==0) _numfiles++;
-  }
-  if (_numfiles==0) {
-    usage();
-    exit(1);
-  }
-  //Allocate the data structures for each set of data
+  // Each system is a flag, a filename and six site parameters.
+  if (argc==1 || (argc-1)%8!=0) usage();
+  _numfiles = (argc-1)/8;
   _data = new IntegPeriod*[_numfiles];
-  _cache = new IntegPeriod**[_numfiles];
   _sites = new Site*[_numfiles];
   _numdata = new int[_numfiles];
-  for (int i=0; i<_numfiles; i++) {
-    _data[i] = NULL;
-    _sites[i] = NULL;
-    _numdata[i] = 0;
-  }
 
-  //Load the data and info about each system
-  int currdata = 0;
-  for (int i=0; i<argc; i++) {
-    string arg = string(argv[i]);
-    if (arg=="-F" || arg=="-f" || arg=="-file" || arg=="--file") {
-      if (argc<i+8) {
-	if (argc>i+1) cerr << "After \"" << argv[i+1] << "\" argument:\n";
-	usage();
-      }
-      i++;
-      //First is meant to come the file name
-      bool badload = !IntegPeriod::load(_data[currdata],
-					_numdata[currdata], argv[i]);
-      if (badload || _data[currdata]==NULL || _numdata[currdata]==0) {
-	cerr << "I just tried to load \"" << argv[i] << "\" and had no luck.\n";
-	usage();
-      }
-      cout << "Loaded " << _numdata[currdata] << " from " << argv[i] << endl;
-      //Build a string out of the next 6 arguments
-      string arg;
-      for (int j=i+1; j<i+7; j++) {
-	arg += argv[j];
-	arg += " ";
-      }
-      _sites[currdata] = Site::parseSite(arg);
-      if (_sites[currdata]==NULL) exit(1);
-      i+=6;
-
-      //Apply the phase shift
-      /*for (int j=0; j<_numdata[currdata]; j++) {
-	_data[currdata][j].phase -= _sites[currdata]->getPhaseOffset();
-	if (_data[currdata][j].phase<-PI)
-	  _data[currdata][j].phase = 2*PI+_data[currdata][j].phase;
-	else if (_data[currdata][j].phase>PI)
-	  _data[currdata][j].phase = -2*PI+_data[currdata][j].phase;
-      }*/
-
-      currdata++;
+  for (int sys=0; sys<_numfiles; ++sys) {
+    int i = 1 + 8*sys;
+    string flag(argv[i]);
+    if (flag!="-F" && flag!="-f" && flag!="-file" && flag!="--file") usage();
+    const char *filename = argv[i+1];
+    if (!IntegPeriod::load(_data[sys], _numdata[sys], filename)
+        || !_data[sys] || !_numdata[sys]) {
+      cerr << "Could not load " << filename << endl;
+      return 1;
+    }
+    cout << "Loaded " << _numdata[sys] << " from " << filename << endl;
+    string site;
+    for (int j=i+2; j<i+8; ++j) {
+      site += argv[j];
+      site += " ";
+    }
+    _sites[sys] = Site::parseSite(site);
+    if (!_sites[sys]) return 1;
+    // Both the plot and the search bins use a single sidereal day.
+    const timegen_t day = 86400000000LL;
+    for (int j=0; j<_numdata[sys]; ++j) {
+      timegen_t &time = _data[sys][j].timeStamp;
+      if (time>day) time = Abs2LST(time, _sites[sys]->getSite());
+      time %= day;
+      if (time<0) time += day;
     }
   }
 
-  ostringstream out;
-  switch (_display) {
-  case screen:
-    out << "/XS";
-    break;
-  case postscript:
-    out << _savefile << "/CPS";
-    break;
-  case png:
-    out << _savefile << "/PNG";
-    break;
-  case dump:
-    out << _savefile << "/VWD";
-    break;
-  default:
-    assert(false);
-    break;
-  }
-
-  if (cpgbeg(0, out.str().c_str(), 2, 2) != 1)
-    exit(1);
-  cpgsvp(0.05,0.95,0.1,0.9);
   PlotArea::setPopulation(4);
-  cpgsch(1.2);
 
-  PlotArea *x = PlotArea::getPlotArea(0);
-  x->setTitle("Observed Amplitudes");
-  x->setAxisY("Amplitude", 50000, 0, false);
-  x->setAxisX("Time (Hours)", 24, 0, false);
-
-  for (int sys=0; sys<_numfiles; sys++) {
-    float temp[_numdata[sys]];
-    float timedata[_numdata[sys]];
-    for (int i=0; i<_numdata[sys]; i++) {
-      temp[i] = _data[sys][i].amplitude;
-      timedata[i] = _data[sys][i].timeStamp/float(3600000000.0);
-    }
-    x->plotPoints(_numdata[sys], timedata, temp, 3+sys);
-  }
-
-  x = PlotArea::getPlotArea(1);
-  x->setTitle("Observed Phases");
-  x->setAxisY("Phase", PI, -PI, false);
-  x->setAxisX("Time (Hours)", 24, 0, false);
-
-  for (int sys=0; sys<_numfiles; sys++) {
-    float temp[_numdata[sys]];
-    float timedata[_numdata[sys]];
-    for (int i=0; i<_numdata[sys]; i++) {
-      temp[i] = _data[sys][i].phase;
-      timedata[i] = _data[sys][i].timeStamp/float(3600000000.0);
-    }
-    x->plotPoints(_numdata[sys], timedata, temp, 3+sys);
-  }
+  plotVisibilities(_data, false);
 
   _numsources = 15;
   _sources = new ExtendedSource*[_numsources];
   pair_t startpos = {PI,0};
   for (int i=0; i<_numsources; i++) {
     _sources[i] = new ExtendedSource(startpos, 0, 0);
-  }
-
-  for (int i=0; i<_numfiles; i++) {
-    _cache[i] = new IntegPeriod*[_numsources];
-    for (int j=0; j<_numsources; j++) {
-      _cache[i][j] = new IntegPeriod[_numdata[i]];
-    }
   }
 
   int placement = 1;
@@ -208,7 +126,7 @@ int main (int argc, char *argv[])
     if (numloops==3) {
       numloops=0;
       //knock out a random source
-      int src = (int)(_numsources*(float(rand())/RAND_MAX));
+      int src = static_cast<int>(_numsources*(rand()/(RAND_MAX+1.0)));
       cout << "Randomly knocking out source {" << printRADec(_sources[src]->getPosition()) << " " << 180*_sources[src]->getRadius()/PI << "deg " << _sources[src]->getFlux() << "}\n";
       _sources[src]->setFlux(0.0);
     }
@@ -259,8 +177,8 @@ float suggestRA(IntegPeriod **testdata)
       float qerr = _data[sys][i].amplitude*sin(_data[sys][i].phase)
 	- testdata[sys][i].amplitude*sin(testdata[sys][i].phase);
       float thiserr = sqrt(ierr*ierr + qerr*qerr);
-      //Find the right LST/RA bin for this data point   
-      int index = (int)(len*(float(testdata[sys][i].timeStamp)/86400000000ll));
+      // Integer division keeps samples near midnight in the last bin.
+      int index = testdata[sys][i].timeStamp * len / 86400000000LL;
       eacherr[index] += thiserr;
       numcontrib[index]++;
     }
@@ -404,35 +322,7 @@ ExtendedSource *replaceSource(int srcnum,
 	bestra = ra;
 	bestdec = dec;
 
-	PlotArea *x = PlotArea::getPlotArea(2);
-	x->setTitle("Modelled Amplitudes");
-	x->setAxisY("Amplitude", 50000, 0, false);
-	x->setAxisX("Time (Hours)", 24, 0, false);
-
-	for (int sys=0; sys<_numfiles; sys++) {
-	  float temp[_numdata[sys]];
-	  float timedata[_numdata[sys]];
-	  for (int i=0; i<_numdata[sys]; i++) {
-	    temp[i] = tempdata[sys][i].amplitude;
-	    timedata[i] = tempdata[sys][i].timeStamp/float(3600000000.0);
-	  }
-	  x->plotPoints(_numdata[sys], timedata, temp, 3+sys);
-	}
-
-	x = PlotArea::getPlotArea(3);
-	x->setTitle("Modelled Phases");
-	x->setAxisY("Phase", PI, -PI, false);
-	x->setAxisX("Time (Hours)", 24, 0, false);
-
-	for (int sys=0; sys<_numfiles; sys++) {
-	  float temp[_numdata[sys]];
-	  float timedata[_numdata[sys]];
-	  for (int i=0; i<_numdata[sys]; i++) {
-	    temp[i] = tempdata[sys][i].phase;
-	    timedata[i] = tempdata[sys][i].timeStamp/float(3600000000.0);
-	  }
-	  x->plotPoints(_numdata[sys], timedata, temp, 3+sys);
-	}
+	plotVisibilities(tempdata, true);
       }
     }
   }

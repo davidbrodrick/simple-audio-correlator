@@ -43,11 +43,7 @@ ThreadedObject::ThreadedObject()
 //Destructor
 ThreadedObject::~ThreadedObject()
 {
-  Lock();
-  if (itsKeepRunning) {
-    itsKeepRunning=false;
-    pthread_join(itsThread,NULL);
-  }
+  stop();
   pthread_mutex_destroy(&itsLock);
 }
 

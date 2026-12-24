@@ -19,6 +19,7 @@
 #ifndef _THREADEDOBJECT_HDR_
 #define _THREADEDOBJECT_HDR_
 
+#include <atomic>
 #include <pthread.h>
 
 //Forward declarations
@@ -54,7 +55,7 @@ protected:
   pthread_mutex_t itsLock;
   //Indicates if the thread should keep running. You should include
   //this as a loop condition in your main loop for the thread.
-  bool itsKeepRunning;
+  std::atomic<bool> itsKeepRunning;
 };
 
 #endif

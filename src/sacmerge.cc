@@ -10,7 +10,6 @@
 
 //A basic one for merging data sets together, possibly with RFI processing
 
-#include <PlotArea.h>
 #include <RFI.h>
 #include <IntegPeriod.h>
 #include <TimeCoord.h>
@@ -22,16 +21,8 @@
 #include <time.h>
 #include <sys/time.h>
 #include <math.h>
-#include <assert.h>
-
-extern "C" {
-#include <cpgplot.h>
-    int main(int argc, char *argv[]);
-}
 
 using namespace::std;
-
-bool _display = true; //Should we display the resulting data set?
 
 //These control the order in which data are merged
 bool _relative = false; //Merge by offset from start of the file?
@@ -73,22 +64,25 @@ void mergeData();
 void processData();
 //Integrate data
 void averageData();
-//Draw a graph of the result data
-void plotData();
 
 
 /////////////////////////////////////////////////////////////////
 int main (int argc, char *argv[])
 {
   parseArgs(argc, argv);
+  if (_numdata==0) usage();
   loadData();
   if (_relative) getRelativeTimes();
   if (_refdata!=NULL) calibrateData();
   mergeData();
   if (_rfi) processData();
-  if (_average) averageData();
+  if (_average && _reslen>0) averageData();
   IntegPeriod::write(_resdata, _reslen, _resfile);
-  if (_display) plotData();
+  delete[] _resdata;
+  delete[] _refdata;
+  delete[] _data;
+  delete[] _datalen;
+  delete[] _datanames;
   return 0;
 }
 
@@ -99,7 +93,7 @@ void getRelativeTimes()
 {
   for (int i=0; i<_numdata; i++) {
     timegen_t earliest = _data[i][0].timeStamp;
-    for (int j=1; j<_datalen[i]; j++) {
+    for (int j=0; j<_datalen[i]; j++) {
       _data[i][j].timeStamp -= earliest;
     }
   }
@@ -122,7 +116,9 @@ void calibrateData()
 //Integrate the data
 void averageData()
 {
-  IntegPeriod::integrate(_resdata, _reslen, _resdata, _reslen, _inttime);
+  IntegPeriod *original = _resdata;
+  IntegPeriod::integrate(_resdata, _reslen, original, _reslen, _inttime);
+  delete[] original;
 }
 
 
@@ -133,8 +129,11 @@ void processData()
   cout << "RFI processing data..";
   powerClean(_resdata, _reslen, 1.4, 10);
   markOutliers(_resdata, _reslen, _sigma, 20, false);
-  int d = IntegPeriod::purgeFlagged(_resdata, _reslen, _resdata, _reslen);
-  cout << "\tdiscarded " << d << endl;
+  IntegPeriod *original = _resdata;
+  int count = _reslen;
+  IntegPeriod::purgeFlagged(_resdata, _reslen, original, count);
+  delete[] original;
+  cout << "\tdiscarded " << count - _reslen << endl;
 }
 
 
@@ -152,17 +151,10 @@ void mergeData()
       _resdata[resi] = _data[i][j];
       resi++;
     }
+    delete[] _data[i];
   }
   cout << "Time-sorting data\n";
   IntegPeriod::sort(_resdata, _reslen);
-}
-
-
-/////////////////////////////////////////////////////////////////
-//Draw a graph of the result data
-void plotData()
-{
-
 }
 
 
@@ -226,7 +218,7 @@ void parseArgs(int argc, char **argv)
       }
       istringstream tmp(argv[i+1]);
       tmp >> _inttime;
-      if (tmp.fail() || _inttime<0 || _inttime>100000) {
+      if (tmp.fail() || !tmp.eof() || _inttime<=0 || _inttime>100000) {
 	cerr << "ERROR: Bad argument after -i option\n";
 	cerr << "You should specify the integration (averaging) time in seconds\n";
 	exit(1);
@@ -242,7 +234,7 @@ void parseArgs(int argc, char **argv)
       }
       istringstream tmp(argv[i+1]);
       tmp >> _sigma;
-      if (tmp.fail() || _sigma<0.0) {
+      if (tmp.fail() || !tmp.eof() || _sigma<0.0) {
 	cerr << "ERROR: Insufficient arguments after -s option\n";
 	cerr << "This controls how much data is rejected as RFI, 0=lots, 10=not much\n";
 	exit(1);
@@ -255,6 +247,7 @@ void parseArgs(int argc, char **argv)
 	exit(1);
       }
       cout << "will calibrate against " << argv[i+1] << endl;
+      delete[] _refdata;
       if (!IntegPeriod::load(_refdata, _reflen, argv[i+1]) ||
 	  _reflen ==0 || _refdata==NULL) {
 	cerr << "ERROR: -c expects the filename of the calibration data\n";

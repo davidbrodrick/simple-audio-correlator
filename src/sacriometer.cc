@@ -15,29 +15,13 @@
 #include <iostream>
 #include <stdlib.h>
 #include <sstream>
+#include <vector>
 #include <iomanip>
 #include <time.h>
 #include <sys/time.h>
 #include <math.h>
-#include <assert.h>
-
-extern "C" {
-#include <cpgplot.h>
-    int main(int argc, char *argv[]);
-}
 
 using namespace::std;
-
-//Different ways we can output the graph.
-typedef enum displayT {
-  screen,
-  postscript,
-  png,
-  dump
-} displayT;
-
-displayT _display = screen; //Output device to display data to
-char *_savefile = NULL; //File to write any output graphs to (if not screen)
 
 int _numflares = 0; //Number of solar flares being processed
 SolarFlare *_flares = NULL; //Pointers to the data from each file
@@ -51,30 +35,8 @@ void loadFlare(int num);
 /////////////////////////////////////////////////////////////////
 int main (int argc, char *argv[])
 {
-  ostringstream out;
-  switch (_display) {
-  case screen:
-    out << "/XS";
-    break;
-  case postscript:
-    out << _savefile << "/CPS";
-    break;
-  case png:
-    out << _savefile << "/PNG";
-    break;
-  case dump:
-    out << _savefile << "/VWD";
-    break;
-  default:
-    assert(false);
-    break;
-  }
-
-  if (cpgbeg(0, out.str().c_str(), 3, 1) != 1)
-    exit(1);
-  cpgsvp(0.05,0.95,0.1,0.9);
+  if (argc<2) usage();
   PlotArea::setPopulation(3);
-  cpgsch(1.2);
 
   _numflares = argc-1;
   _flares = new SolarFlare[_numflares];
@@ -82,9 +44,40 @@ int main (int argc, char *argv[])
   for (int i=1; i<argc; i++) {
     _flarenames[i-1] = argv[i];
     loadFlare(i-1);
+    // Keep the last plot visible after this batch exits.
+    bool ok = i == argc-1 ? PlotArea::render("", "", false, "sacriometer") : PlotArea::update("sacriometer");
+    if (!ok) return 1;
   }
 
   return 0;
+}
+
+
+// Both calibration sections give a count followed by one pair per line.
+static vector<timegen_t> readCalibrationTimes(istream &file)
+{
+  string line;
+  int count;
+  if (!getline(file, line) || !(istringstream(line) >> count) || count<=0) {
+    cerr << "ERROR reading number of calibration time pairs\n";
+    exit(1);
+  }
+  vector<timegen_t> times;
+  for (int i=0; i<count; ++i) {
+    string start, end;
+    if (!getline(file, line) || !(istringstream(line) >> start >> end)) {
+      cerr << "ERROR reading calibration time pair " << i+1 << endl;
+      exit(1);
+    }
+    timegen_t first = parseTime(start), last = parseTime(end);
+    if (first<0 || last<0) {
+      cerr << "Invalid calibration times " << start << " " << end << endl;
+      exit(1);
+    }
+    times.push_back(first);
+    times.push_back(last);
+  }
+  return times;
 }
 
 
@@ -98,15 +91,12 @@ void loadFlare(int num)
     exit(1);
   }
 
-  _flares[num] = SolarFlare();
-
   char line[1001];
   line[1000] = '\0';
   tfile.getline(line, 1000);
   istringstream l(line);
   float lat, lon;
-  l >> lon >> lat;
-  if (lon>180.0 || lon<-180.0 || lat<-90 || lat>90) {
+  if (!(l >> lon >> lat) || lon>180.0 || lon<-180.0 || lat<-90 || lat>90) {
     cerr << "ERROR reading site location\n";
     exit(1);
   }
@@ -129,8 +119,14 @@ void loadFlare(int num)
   tfile.getline(line, 1000);
   istringstream q1(line);
   float noise = 0.0;
-  q1 >> noise;
-  _flares[num].loadRadiometer(radiometer_file, channel, noise);
+  if (!(q1 >> noise)) {
+    cerr << "ERROR reading radiometer noise\n";
+    exit(1);
+  }
+  if (!_flares[num].loadRadiometer(radiometer_file, channel, noise)) {
+    cerr << "ERROR reading radiometer data file \"" << radiometer_file << "\"\n";
+    exit(1);
+  }
 
   tfile.getline(line, 1000);
   string reference_file = string(line);
@@ -145,31 +141,17 @@ void loadFlare(int num)
   }
   tfile.getline(line, 1000);
   istringstream q2(line);
-  noise = 0.0;
-  q2 >> noise;
+  if (!(q2 >> noise)) {
+    cerr << "ERROR reading reference noise\n";
+    exit(1);
+  }
   if (!_flares[num].loadReference(reference_file, channel, noise)) {
     cerr << "ERROR reading reference data file \"" << reference_file << "\"\n";
     exit(1);
   }
 
-  tfile.getline(line, 1000);
-  istringstream n(line);
-  int numpairs = 0;
-  n >> numpairs;
-  timegen_t refcals[numpairs*2];
-  if (numpairs<=0) {
-    cerr << "ERROR reading number of reference calibration times\n";
-    exit(1);
-  }
-  for (int i=0; i<numpairs; i++) {
-    tfile.getline(line, 1000);
-    istringstream q(line);
-    string t1, t2;
-    q >> t1 >> t2;
-    refcals[2*i] = parseTime(t1);
-    refcals[2*i+1] = parseTime(t2);
-  }
-  _flares[num].setReferenceCalTimes(refcals, 2*numpairs);
+  vector<timegen_t> refcals = readCalibrationTimes(tfile);
+  _flares[num].setReferenceCalTimes(refcals.data(), refcals.size());
   _flares[num].calibrateReference();
   _flares[num].displayRadiometer(0);
   _flares[num].getAbsorption();
@@ -187,24 +169,8 @@ void loadFlare(int num)
   }
   //_flares[num].displayGOES(2);
 
-  tfile.getline(line, 1000);
-  istringstream w(line);
-  numpairs = 0;
-  w >> numpairs;
-  timegen_t goescals[numpairs*2];
-  if (numpairs<=0) {
-    cerr << "ERROR reading number of GOES calibration times\n";
-    exit(1);
-  }
-  for (int i=0; i<numpairs; i++) {
-    tfile.getline(line, 1000);
-    istringstream q(line);
-    string t1, t2;
-    q >> t1 >> t2;
-    goescals[2*i]   = parseTime(t1);
-    goescals[2*i+1] = parseTime(t2);
-  }
-  _flares[num].setGOESCalTimes(goescals, numpairs*2);
+  vector<timegen_t> goescals = readCalibrationTimes(tfile);
+  _flares[num].setGOESCalTimes(goescals.data(), goescals.size());
   _flares[num].calibrateGOES();
   _flares[num].displayFitAndGOES(2);
   cout << _flarenames[num] << ":\t";
@@ -219,6 +185,6 @@ void loadFlare(int num)
 //Print a much needed error message and exit
 void usage()
 {
-  cerr << endl;
+  cerr << "Usage: sacriometer <flare-config> [<flare-config> ...]\n";
   exit(1);
 }

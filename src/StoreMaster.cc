@@ -9,6 +9,8 @@
 // $Id: StoreMaster.cc,v 1.8 2004/04/16 12:57:20 brodo Exp $
 
 #include <StoreMaster.h>
+#include <cstdlib>
+#include <algorithm>
 #include <IntegPeriod.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -28,28 +30,8 @@ const int StoreMaster::theirMaxResults = 1000000;
 //Constructor
 StoreMaster::StoreMaster(char *path, long long maxage,
 			 int savebufsize, int storebufsize)
-:itsOldest(0),
-itsNewest(0),
-itsSaveBufSize(savebufsize),
-itsSaveBuf(itsSaveBufSize),
-itsNumQueued(0),
-itsStoreBufSize(storebufsize),
-itsStoreBuf(itsStoreBufSize),
-itsMaxDataAge(maxage)
+:StoreMaster(string(path), maxage, savebufsize, storebufsize)
 {
-  //assert(itsStoreBufSize>=itsSaveBufSize);
-
-  //Initialise class lock
-  pthread_mutex_init(&itsLock, NULL);
-  pthread_mutex_init(&itsDirLock, NULL);
-
-  //Make a copy of the argument save path string
-  int len = strlen(path)+1;
-  itsSaveDir = new char[len];
-  strcpy(itsSaveDir, path);
-  //Check if we need to add trailing / to directory name
-  if (itsSaveDir[len-2]!='/') itsSaveDir[len-2] = '/';
-  itsSaveDir[len-1]='\0';
 }
 
 
@@ -73,12 +55,9 @@ itsMaxDataAge(maxage)
   pthread_mutex_init(&itsDirLock, NULL);
 
   //Make a copy of the argument save path string
-  int len = path.length()+2;
-  itsSaveDir = new char[len];
+  if (path.empty() || path.back()!='/') path += '/';
+  itsSaveDir = new char[path.size()+1];
   strcpy(itsSaveDir, path.c_str());
-  //Check if we need to add trailing / to directory name
-  if (itsSaveDir[len-2]!='/') itsSaveDir[len-2] = '/';
-  itsSaveDir[len-1]='\0';
 }
 
 
@@ -88,9 +67,11 @@ StoreMaster::~StoreMaster()
 {
   //Ensure all data has been written to file
   flush();
-  //Get lock, and then destroy it
-  Lock();
+  int newest = itsStoreBuf.getEpoch();
+  for (int i=itsStoreBuf.getOldest(); i<=newest; ++i)
+    delete itsStoreBuf.get(i);
   pthread_mutex_destroy(&itsLock);
+  pthread_mutex_destroy(&itsDirLock);
   //Free all allocated memory
   delete[] itsSaveDir;
 }
@@ -114,9 +95,8 @@ void StoreMaster::flush(bool havelock)
   while(res && epoch<=newest) {
     int bufepoch = epoch;
     time_t filetime = itsSaveBuf.get(bufepoch)->timeStamp/1000000;
-    struct tm *utc = gmtime(&filetime);
     struct tm fileutc;
-    memcpy(&fileutc,utc,sizeof(struct tm));
+    gmtime_r(&filetime, &fileutc);
 
     //Get the name of the file based on timestamp
     ostringstream oss;
@@ -142,12 +122,13 @@ void StoreMaster::flush(bool havelock)
       //Get the next data to be saved from the buffer
       IntegPeriod *saveper = itsSaveBuf.get(epoch);
       time_t thistime = saveper->timeStamp/1000000;
-      utc = gmtime(&thistime);
-      if (utc->tm_year!=fileutc.tm_year ||
-	  utc->tm_mon!=fileutc.tm_mon ||
-	  utc->tm_mday!=fileutc.tm_mday ||
-	  utc->tm_hour!=fileutc.tm_hour ||
-	  utc->tm_min!=fileutc.tm_min)
+      struct tm utc;
+      gmtime_r(&thistime, &utc);
+      if (utc.tm_year!=fileutc.tm_year ||
+	  utc.tm_mon!=fileutc.tm_mon ||
+	  utc.tm_mday!=fileutc.tm_mday ||
+	  utc.tm_hour!=fileutc.tm_hour ||
+	  utc.tm_min!=fileutc.tm_min)
       {
         //Time to change the destination file
         break;
@@ -243,10 +224,8 @@ IntegPeriod *StoreMaster::get(long long epoch)
       //We found the requested data, allocate memory and load from file
       res = new IntegPeriod;
       *infile >> (*res);
-      //Finished with the file
-      infile->close();
-      delete infile;
     }
+    delete infile;
   }
   Unlock();
   return res;
@@ -269,18 +248,15 @@ IntegPeriod **StoreMaster::get(long long startepoch,
   long long epoch = startepoch;
 
   Lock();
-//  cerr << "Request for " << startepoch << " oldest is " << itsOldest << " newest is " << itsNewest << endl;
-  //Grab a timestamp for the oldest data in memory
   long long oldest = itsOldest;
-  if (itsOldest!=0 && epoch>=itsOldest && epoch<itsNewest) {
-    inmemory = true;
-  }
-  //Unlock memory storage so new data can be inserted. while we load from disk
-  Unlock();
+  inmemory = oldest!=0 && epoch>=oldest;
+  // Release the cache only while searching older records on disk.
+  havelock = inmemory;
+  if (!havelock) Unlock();
 
   //We loop through all files between the specified epoch and the
   //present pulling out the requested data
-  ifstream *infile;
+  ifstream *infile = NULL;
   while (!buffull&&!inmemory) {
     //Open the appropriate file
     if (firstfile) {
@@ -289,24 +265,22 @@ IntegPeriod **StoreMaster::get(long long startepoch,
       if (!findEpoch(epoch, infile)) {
 	//File didn't exist, move along to the next
 	if (!(epoch = nextFile(epoch, infile))) {
-	  if (!havelock) Lock();
 	  break;
 	}
       }
     } else {
       //Try to open the next file
       if (!(epoch = nextFile(epoch, infile))) {
-	if (!havelock) Lock();
 	break;
       }
     }
 
     //Load the data from the current file
-    while (!infile->eof()&&!buffull&&!inmemory) {
+    while (*infile&&!buffull&&!inmemory) {
       res[count] = new IntegPeriod;
       *infile >> (*res[count]);
-      if (infile->eof()) {
-	//If we had an EOF the last period loaded will be invalid
+      if (!*infile) {
+	//An incomplete record cannot be returned.
 	delete res[count];
       } else {
 	//If we are close to data in the memory cache get the lock
@@ -326,7 +300,7 @@ IntegPeriod **StoreMaster::get(long long startepoch,
 	} else {
 	  count++;
 	  //Check if we have exceeded the allowed number of results
-	  if (count>theirMaxResults) buffull = true;
+	  if (count>=theirMaxResults) buffull = true;
 	  if (count==ressize && !buffull) {
 	    //We have filled the output array, so double it's size
 	    ressize*=2;
@@ -342,54 +316,46 @@ IntegPeriod **StoreMaster::get(long long startepoch,
     //Finished with this file
     infile->close();
   }
-  Unlock();
+  delete infile;
 
-  //We have loaded all data from disk, now add any still in memory
+  // Keep the cache locked while copying. A new capture can evict and free
+  // the oldest record, even when this request only wanted cached data.
+  if (!havelock) Lock();
   if (!buffull && itsOldest!=0) {
     int last  = itsStoreBuf.getOldest();
     int newest = itsStoreBuf.getEpoch();
 
-    //Find the first data older than the requested epoch
+    // Match findEpoch: the first record must be strictly after the start.
     assert(last<=newest);
     while (last<=newest) {
       IntegPeriod *loadper = itsStoreBuf.get(last);
-      if (loadper->timeStamp>=startepoch) {
+      if (loadper->timeStamp>startepoch) {
 	break;
       }
       last++;
     }
-    //If not returning all recent data find the last datum we will return
     if (endepoch!=0) {
-      //Find the first data older than the requested epoch
-      while (newest>last && (*itsStoreBuf.get(newest))>endepoch) {
+      // There may be no cached record at or before the end.
+      while (newest>=last && itsStoreBuf.get(newest)->timeStamp>endepoch) {
 	newest--;
       }
     }
 
-    //Count how many buffered periods are stored in memory
-//    cerr << count + newest-last+1 << " = " << count << "+" <<newest-last+1<<endl;
-    count += newest - last + 1;
-    //Ensure there is room for the extra data
-    if (count>ressize) {
-      IntegPeriod **newres = new IntegPeriod*[count];
-      //Copy all existing data over to new storage array
-      for (int i=0; i<ressize; i++) newres[i] = res[i];
+    int cached = std::min(newest - last + 1, theirMaxResults - count);
+    if (count + cached > ressize) {
+      IntegPeriod **newres = new IntegPeriod*[count + cached];
+      std::copy(res, res + count, newres);
       delete[] res;
       res = newres;
-      ressize = count;
     }
-    int initval = count-newest+last-1;
-    for (int i=initval; i<count; i++) {
-      //Clone each of the data we are going to return
-      IntegPeriod *loadper = itsStoreBuf.get(last);
-      if (loadper==NULL) break;
-      res[i] = new IntegPeriod;
-      (*res[i]) = (*loadper);
-      last++;
+    for (int i=0; i<cached; ++i, ++last) {
+      res[count] = new IntegPeriod;
+      *res[count] = *itsStoreBuf.get(last);
+      ++count;
     }
   }
+  Unlock();
 
-//  Unlock();
   //Check if we created the array for nothing
   if (count==0 && res) {
     delete[] res;
@@ -405,25 +371,26 @@ void StoreMaster::toFileName(long long epoch, ostringstream &output)
 {
   //Build up the name of the file based on timestamp
   time_t filetime = epoch/1000000;
-  struct tm *utc = gmtime(&filetime);
+  struct tm utc;
+  gmtime_r(&filetime, &utc);
   //Base directory given to the program
   output << itsSaveDir;
   //Year
-  output << 1900+utc->tm_year << "/";
+  output << 1900+utc.tm_year << "/";
   //Month
-  int temp = utc->tm_mon+1;
+  int temp = utc.tm_mon+1;
   if (temp<10) output << "0" << temp << "/";
   else output << temp << "/";
   //Day of month
-  temp = utc->tm_mday;
+  temp = utc.tm_mday;
   if (temp<10) output << "0" << temp << "/";
   else output << temp << "/";
   //Hour of day
-  temp = utc->tm_hour;
+  temp = utc.tm_hour;
   if (temp<10) output << "0" << temp;
   else output << temp;
   //Minute of the hour
-  temp = utc->tm_min;
+  temp = utc.tm_min;
   if (temp<10) output << "0" << temp;
   else output << temp;
 }
@@ -436,11 +403,8 @@ bool StoreMaster::checkDirs(ostringstream &arg)
   bool res = true;
 
   string savepath(arg.str());
-  int start = savepath.find("/");
-  int end = savepath.find("/", start+1);
-
-//  pthread_mutex_lock(&itsDirLock);
-  while (start!=-1 && end!= -1 && res) {
+  size_t end = savepath.find('/');
+  while (end!=string::npos && res) {
     //Get the path for the next directory in the string
     string temppath = savepath.substr(0,end+1);
     //check if the directory already exists
@@ -456,10 +420,8 @@ bool StoreMaster::checkDirs(ostringstream &arg)
       }
     }
     //Advance to the next directory name
-    start = end + 1;
-    end = savepath.find("/", start+1);
+    end = savepath.find('/', end+1);
   }
-//  pthread_mutex_unlock(&itsDirLock);
   return res;
 }
 
@@ -511,12 +473,12 @@ bool StoreMaster::findEpoch(long long epoch, ifstream *&infile)
   pthread_mutex_lock(&itsDirLock);
   //First check if a file exists for the specified epoch
   if (checkFile(epoch, infile)) {
-    while (!infile->eof()&&!res) {
+    while (*infile&&!res) {
       //Read just the size and timestamp from the file
       int size;
       infile->read((char*)&size, sizeof(int));
       infile->read((char*)&tstamp, sizeof(long long));
-      if (infile->eof()) break;
+      if (!*infile || size<readsize) break;
       if (tstamp<=epoch) {
 	//We need to seek to the start of the next period
 	infile->seekg(size-readsize,ios::cur);
@@ -649,22 +611,23 @@ bool StoreMaster::fileAfter(string basedir,
 {
   bool done = false;
   time_t searchtime = epoch/1000000;
-  struct tm *searchutc = gmtime(&searchtime);
+  struct tm searchutc;
+  gmtime_r(&searchtime, &searchutc);
   bool sameday = true, samemonth = true;
 
   //These hold a string form of the argument time
   ostringstream argyear, argmonth, argday, argfile;
-  argyear << 1900+searchutc->tm_year;
-  int temp = searchutc->tm_mon+1;
+  argyear << 1900+searchutc.tm_year;
+  int temp = searchutc.tm_mon+1;
   if (temp<10) argmonth << "0" << temp;
   else argmonth << temp;
-  temp = searchutc->tm_mday;
+  temp = searchutc.tm_mday;
   if (temp<10) argday << "0" << temp;
   else argday << temp;
-  temp = searchutc->tm_hour;
+  temp = searchutc.tm_hour;
   if (temp<10) argfile << "0" << temp;
   else argfile << temp;
-  temp = searchutc->tm_min;
+  temp = searchutc.tm_min;
   if (temp<10) argfile << "0" << temp;
   else argfile << temp;
 
@@ -672,10 +635,11 @@ bool StoreMaster::fileAfter(string basedir,
   ostringstream dirname;
   //Get a list of all year directories
   dirname << basedir;
-  dirent **yearslist;
+  dirent **yearslist = NULL;
   int numyears = scandir(dirname.str().c_str(), &yearslist,
 			 quaddigit, alphasort);
-  if (numyears==0) {
+  if (numyears<=0) {
+    free(yearslist);
     //No data in the archive
     return false;
   }
@@ -692,20 +656,13 @@ bool StoreMaster::fileAfter(string basedir,
       break;
     }
   }
-  //Ensure we found at least one suitable directory to search
-  if (startyear==numyears) {
-    for (int rm=0;rm<numyears;rm++) delete yearslist[rm];
-    delete[] yearslist;
-    done = true;
-  }
-
   //Loop over each year
   for (int year=startyear; year<numyears && !done; year++) {
     ostringstream yeardir;
     yeardir << itsSaveDir << yearslist[year]->d_name << "/";
     //cerr << "yeardir is " << yeardir.str() <<endl;
     //Next we need to get a listing of what months have data for this year
-    dirent **monthslist;
+    dirent **monthslist = NULL;
     int nummonths = scandir(yeardir.str().c_str(), &monthslist,
 			    bidigit, alphasort);
     int startmonth = 0;
@@ -729,7 +686,7 @@ bool StoreMaster::fileAfter(string basedir,
       //cerr << "monthdir is " << monthdir.str() << endl;
 
       //Next get a listing of what days are available for this month
-      dirent **dayslist;
+      dirent **dayslist = NULL;
       int numdays = scandir(monthdir.str().c_str(), &dayslist,
 			    bidigit, alphasort);
       int startday = 0;
@@ -753,7 +710,7 @@ bool StoreMaster::fileAfter(string basedir,
 	//cerr << "daydir is " << daydir.str() << endl;
 
 	//Finally get a listing of what files are present
-	dirent **fileslist;
+	dirent **fileslist = NULL;
 	int numfiles = scandir(daydir.str().c_str(), &fileslist,
 			       quaddigit, alphasort);
 
@@ -774,21 +731,21 @@ bool StoreMaster::fileAfter(string basedir,
           done = true;
 	}
 	sameday = false;
-	for (int rm=0;rm<numfiles;rm++) delete fileslist[rm];
-	delete[] fileslist;
+	for (int rm=0;rm<numfiles;rm++) free(fileslist[rm]);
+	free(fileslist);
       } //End "for each day"
       samemonth = sameday = false;
-      for (int rm=0;rm<numdays;rm++) delete dayslist[rm];
-      delete[] dayslist;
+      for (int rm=0;rm<numdays;rm++) free(dayslist[rm]);
+      free(dayslist);
     } //End "for each month"
     samemonth = sameday = false;
 
-    for (int rm=0;rm<nummonths;rm++) delete monthslist[rm];
-    delete[] monthslist;
+    for (int rm=0;rm<nummonths;rm++) free(monthslist[rm]);
+    free(monthslist);
 
   } //End "for each year"
-  for (int rm=0;rm<numyears;rm++) delete yearslist[rm];
-  delete[] yearslist;
+  for (int rm=0;rm<numyears;rm++) free(yearslist[rm]);
+  free(yearslist);
 
   return done;
 }
@@ -893,6 +850,7 @@ void StoreMaster::removeOldData()
 #endif
       if (unlink(fname.str().c_str())!=0) {
 	perror(("StoreMaster:removeOldData:"+fname.str()).c_str());
+        break;
       }
 
       //This is where we need to check for directories which

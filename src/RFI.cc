@@ -21,10 +21,9 @@
 void cleanData(IntegPeriod *&res, int &rescount,
 	       IntegPeriod *data, int count)
 {
-  if (data==NULL || count==0) return;
-
   res = NULL;
   rescount = 0;
+  if (data==NULL || count<=0) return;
   IntegPeriod *tempdata = NULL, *tempdata2 = NULL;
   int tempcount = 0, tempcount2 = 0;
 
@@ -250,7 +249,7 @@ void powerClean(IntegPeriod *data, int size, float cutoff, int len)
 int nearest(int i, timegen_t *a, int alen,
 	    timegen_t *b, int blen, timegen_t cutoff)
 {
-  if (a==NULL || alen==0 || b==NULL || blen==0) return -1;
+  if (!a || i<0 || i>=alen || !b || blen<=0) return -1;
 
   //Need to match up appropriate samples
   //Dodgy slow implementation too
@@ -277,13 +276,14 @@ int nearest(int i, timegen_t *a, int alen,
 int matchTimes(int i, timegen_t *a, int alen,
 	              timegen_t *b, int blen)
 {
-  if (a==NULL || alen==0 || b==NULL || blen==0) return -1;
+  if (!a || i<0 || i>=alen || !b || blen<=0) return -1;
 
   //Need to match up appropriate samples
   //Dodgy slow implementation too
   int b2=-1, a1=-1;
 
   long long bestdiff = a[i] - b[0];
+  if (bestdiff<0) bestdiff = -bestdiff;
   for (int b1=0; b1<blen; b1++) {
     long long thisdiff = a[i] - b[b1];
     if (thisdiff<0) thisdiff = -thisdiff; //Get absolute

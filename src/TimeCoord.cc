@@ -18,6 +18,7 @@
 #include <iomanip>
 #include <math.h>
 #include <cstring>
+#include <limits>
 
 pthread_mutex_t _time_lock_ = PTHREAD_MUTEX_INITIALIZER;
 
@@ -39,26 +40,26 @@ timegen_t parseTime(string arg)
   timegen_t bat = 0;
   istringstream indate(arg);
 
-  if ((signed int)arg.find(":")!=-1) {
+  if (arg.find(':') != string::npos) {
     char temp;
     int hour, min;
 
-    indate >> hour;
-    if (indate.fail() || hour<0 || hour>23) return -1;
+    if (!(indate >> hour >> temp >> min) || temp!=':' ||
+        hour<0 || hour>23 || min<0 || min>59) return -1;
     bat = 3600*hour;
-    indate >> temp;
-    indate >> min;
-    if (min<0 || min>59) return -1;
     bat += 60*min;
     bat*=1000000;
   } else {
-    float temp = 0.0;
+    double temp = 0.0;
     indate >> temp;
     if (indate.fail() || temp<0.0) return -1;
-    bat = (timegen_t)(temp*3600000000.0);
+    double micros = temp*3600000000.0;
+    if (micros >= std::numeric_limits<timegen_t>::max()) return -1;
+    bat = llround(micros);
   }
 
-  return bat;
+  indate >> ws;
+  return indate.eof() ? bat : -1;
 }
 
 
@@ -132,7 +133,8 @@ pair_t Eq2Hor(pair_t hadec, pair_t loc)
   res.c2 = asin(a);
   //This bother deals with finite math at transit
   double d = (sdec-slat*a)/(clat*cos(res.c2));
-  if (d<-1.0) d = -1.0; if (d>1.0) d = 1.0;
+  if (d<-1.0) d = -1.0;
+  if (d>1.0) d = 1.0;
   //Get the Az position
   res.c1 = acos(d);
   //Ensure output in right quadrant and range

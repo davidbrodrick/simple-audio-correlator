@@ -5,203 +5,134 @@
 // it under the terms of the GNU General Public License as published by
 // the Free Software Foundation, version 2.
 //
-// $Id: AudioSource.cc,v 1.3 2003/08/27 13:02:12 bro764 Exp brodo $
-
-//Thread to read raw data from the sound card and write it to an output 
-//buffer. This multi-threaded scheme helps to ensure we capture as much
-//audio as possible - while the processor thread is busy calculating
-//correlation functions and Fourier transforms this thread is already busy 
-//recording the next batch of raw audio data.
 
 #include <AudioSource.h>
-#include <IntegPeriod.h>
+#include <TimeCoord.h>
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <iostream>
-#include <fcntl.h>
-#include <sys/types.h>
-#include <sys/stat.h>
-#include <sys/ioctl.h>
-#include <errno.h>
-#include <sys/soundcard.h>
-#include <stdio.h>
-#include <unistd.h>
-#include <assert.h>
-#include <sys/time.h>
-#include <time.h>
+#include <memory>
+#include <thread>
 
-
-///////////////////////////////////////////////////////////////////////
-//Constructor
-AudioSource::AudioSource(const char *device, Buf<IntegPeriod*> *buf)
-:itsOutputBuf(buf),
-itsDevice(device),
-itsValid(true),
-itsSampRate(8000),
-itsIntegPeriod(1000)
+AudioSource::AudioSource(const char *device, Buf<IntegPeriod*> *buf,
+                         int rate, int integrationMs)
+  : itsOutputBuf(buf), itsPCM(nullptr), itsPeriodFrames(0),
+    itsSampRate(rate), itsIntegPeriod(integrationMs), itsFrames(0)
 {
-  ThreadedObject();
-
-  if (device==0) {
-    itsSimulate = true;
-  } else {
-    //Try to open the audio device
-    if ((itsFD = open(device, O_RDONLY, 0))==-1) {
-      //Error, could not open the audio device
-      perror(itsDevice);
-      itsValid = false;
+  if (device) {
+    int err = snd_pcm_open(&itsPCM, device, SND_PCM_STREAM_CAPTURE,
+                           SND_PCM_NONBLOCK);
+    if (err < 0) {
+      cerr << "Cannot open ALSA capture device '" << device << "': "
+           << snd_strerror(err) << endl;
+      return;
     }
-    //Reset the sound card
-    ioctl(itsFD, SNDCTL_DSP_RESET, 0);
-    //Set audio format, 16 bits
-    int audformat = AFMT_S16_LE;
-    int temp = audformat;
-    if (ioctl(itsFD, SNDCTL_DSP_SETFMT, &temp)==-1) {
-      //Error, could not obtain desired format
-      perror(itsDevice);
-      itsValid = false;
-    }
-    if (temp!=audformat) {
-      cerr << "AUDIO: ERROR: Audio format is not supported\n";
-      itsValid = false;
+    err = configure();
+    if (err < 0) {
+      cerr << "Cannot configure ALSA device '" << device
+           << "' for stereo S16_LE capture at " << rate << " Hz: "
+           << snd_strerror(err) << endl;
+      return;
     }
   }
-  //Configure the default sampling rate
-  setSampRate(itsSampRate);
-  //Set the default integration length (length of audio output)
-  setIntegPeriod(itsIntegPeriod);
-#ifdef DEBUG_AUDIO
-  cerr << "Audio Device Initialised\n";
-#endif
-  }
 
+  // ALSA counts frames, each containing one sample from each receiver.
+  itsFrames = static_cast<long long>(itsSampRate) * itsIntegPeriod / 1000;
+}
 
-///////////////////////////////////////////////////////////////////////
-//Destructor
 AudioSource::~AudioSource()
 {
-  //Close the audio device
-  close(itsFD);
+  stop();
+  if (itsPCM) snd_pcm_close(itsPCM);
 }
 
+int AudioSource::configure()
+{
+  snd_pcm_hw_params_t *params;
+  snd_pcm_hw_params_alloca(&params);
+  int err = snd_pcm_hw_params_any(itsPCM, params);
+  if (err < 0) return err;
+  err = snd_pcm_hw_params_set_access(itsPCM, params, SND_PCM_ACCESS_RW_INTERLEAVED);
+  if (err < 0) return err;
+  err = snd_pcm_hw_params_set_format(itsPCM, params, SND_PCM_FORMAT_S16_LE);
+  if (err < 0) return err;
+  err = snd_pcm_hw_params_set_channels(itsPCM, params, 2);
+  if (err < 0) return err;
+  err = snd_pcm_hw_params_set_rate_near(itsPCM, params, &itsSampRate, nullptr);
+  if (err < 0) return err;
 
-///////////////////////////////////////////////////////////////////////
-//Main loop of execution for audio grabbing thread
+  // Drain the device regularly, even for multi-second integrations.
+  unsigned int periodUs = std::min(itsIntegPeriod, 10) * 1000;
+  unsigned int bufferUs = 200000;
+  err = snd_pcm_hw_params_set_period_time_near(itsPCM, params, &periodUs, nullptr);
+  if (err < 0) return err;
+  err = snd_pcm_hw_params_set_buffer_time_near(itsPCM, params, &bufferUs, nullptr);
+  if (err < 0) return err;
+  err = snd_pcm_hw_params(itsPCM, params);
+  if (err < 0) return err;
+  return snd_pcm_hw_params_get_period_size(params, &itsPeriodFrames, nullptr);
+}
+
+bool AudioSource::readFrames(audio_t *samples, snd_pcm_uframes_t frames,
+                             long long &start)
+{
+  start = getAbs();
+  snd_pcm_uframes_t done = 0;
+  while (itsKeepRunning && done < frames) {
+    snd_pcm_uframes_t chunk = std::min(frames - done, itsPeriodFrames);
+    snd_pcm_sframes_t n = snd_pcm_readi(itsPCM, samples + 2 * done, chunk);
+    if (n > 0) {
+      done += n;
+      continue;
+    }
+    if (n == -EAGAIN || n == 0) {
+      // Use a bounded wait so stop() can join even if capture stalls.
+      n = snd_pcm_wait(itsPCM, 200);
+      if (n >= 0) continue;
+    }
+    if (n == -EINTR) continue;
+
+    int err = snd_pcm_recover(itsPCM, n, 1);
+    if (err < 0) {
+      cerr << "ALSA capture failed on " << snd_pcm_name(itsPCM) << ": "
+           << snd_strerror(err) << endl;
+      return false;
+    }
+    // Never correlate samples on opposite sides of a gap in capture.
+    cerr << "ALSA capture interrupted (" << snd_strerror(n)
+         << "), restarting integration" << endl;
+    done = 0;
+    start = getAbs();
+  }
+  return done == frames;
+}
+
 void AudioSource::run()
 {
-  bool error = false;
+  if (!isValid()) return;
 
-  //On some sound cards the first few reads return rubbish so we
-  //do a few dummy reads here before we start collecting data.
-  if (!itsSimulate) {
-    audio_t splutter[512];
-    for (int i=0; i<10 && !error; i++) {
-      if (read(itsFD, (void*)splutter, 1024)==-1) {
-	perror(itsDevice);
-	error = true;
-      }
-    }
+  if (itsPCM) {
+    // Discard the first frames while the sound card settles.
+    const int warmupFrames = 2560;
+    audio_t warmup[2 * warmupFrames];
+    long long start;
+    if (!readFrames(warmup, warmupFrames, start)) return;
   }
 
-  //Main data collection loop
-  while (itsKeepRunning && !error) {
-    //Allocate memory to hold the audio for the next period
-    audio_t *tempdata = new audio_t[itsLength];
-    //Create the next IntegPeriod and configure it
-    IntegPeriod *intper = new IntegPeriod();
-    intper->audioLen  = itsLength/2; //Because there are 2 channels
-    intper->rawAudio  = tempdata;
-    intper->timeStamp = getTime();   //Timestamp at start of period
-
-    //Read the actual audio data from the audio device
-    if (itsSimulate) {sleep(1);}
-    else {
-      if (read(itsFD, (void*)tempdata, 2*itsLength)==-1) {
-	perror(itsDevice);
-	error = true;
-      }
+  while (itsKeepRunning) {
+    unique_ptr<IntegPeriod> period(new IntegPeriod);
+    period->audioLen = itsFrames;
+    period->rawAudio = new audio_t[getBlockLen()]();
+    if (itsPCM) {
+      if (!readFrames(period->rawAudio, itsFrames, period->timeStamp)) return;
+    } else {
+      period->timeStamp = getAbs();
+      this_thread::sleep_for(chrono::milliseconds(itsIntegPeriod));
     }
-    //Insert the new data in our output buffer
-    itsOutputBuf->put(intper);
+    if (!itsKeepRunning) return;
+
+    itsOutputBuf->put(period.release());
     cout << "." << flush;
   }
-  //Kill our thread, we have finished
-  itsKeepRunning = false;
-  pthread_exit(NULL);
-}
-
-
-///////////////////////////////////////////////////////////////////////
-//Configure the sampling rate, returns actual rate obtained
-int AudioSource::setSampRate(int hz)
-{
-  int res = hz;
-  if (!itsSimulate) {
-    //Configure the sampling rate of the audio device
-    if (ioctl(itsFD, SNDCTL_DSP_SPEED, &hz)==-1) {
-      perror(itsDevice);
-      itsValid = false;
-      res = -1;
-    } else {
-      itsSampRate = hz;
-      res = hz;
-    }
-  }
-#ifdef DEBUG_AUDIO
-  cerr << "AUDIO: Got " << hz << " Hz sampling rate\n";
-#endif
-  return res;
-}
-
-
-///////////////////////////////////////////////////////////////////////
-//Set the number of channels, 1 or 2
-bool AudioSource::setChannels(int num)
-{
-  bool res = true;
-  num -= 1;
-  if (!itsSimulate) {
-    if (ioctl(itsFD, SNDCTL_DSP_STEREO, &num)==-1) {
-      perror(itsDevice);
-      res = itsValid = false;
-    }
-  }
-  return res;
-}
-
-
-///////////////////////////////////////////////////////////////////////
-//Set the duration, in milliseconds, of each block of audio output
-void AudioSource::setIntegPeriod(int ms)
-{
-  assert(ms>1);
-  //If the sampling rate is accurate, each sample takes 1000/samprate ms
-  float eachsamp = 1000/(float)itsSampRate;
-  //Hence we want this many samples for each output block
-  itsLength = 2*static_cast<int>(ms/eachsamp);
-  //Ensure even length for stereo capture
-  if (itsLength%1) itsLength++;
-#ifdef DEBUG_AUDIO
-  cerr << "AUDIO: Set output length to " << itsLength << " samples\n";
-#endif
-}
-
-
-///////////////////////////////////////////////////////////////////////
-//Return true if hardware is configured and the thread is ready to run
-bool AudioSource::isValid()
-{
-  return itsValid;
-}
-
-
-///////////////////////////////////////////////////////////////////////
-//Return the time as microseonds since the epoch
-long long AudioSource::getTime()
-{
-  struct timeval tv = {0,0};
-  long long res;
-  //Get current time from the system
-  gettimeofday(&tv, 0);
-  //Convert to 64 bit
-  res = 1000000*(long long)(tv.tv_sec) + tv.tv_usec;
-  return res;
 }

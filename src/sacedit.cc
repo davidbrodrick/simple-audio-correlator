@@ -8,8 +8,7 @@
 //
 // $Id: sacedit.cc,v 1.2 2004/11/28 09:50:34 brodo Exp brodo $
 
-//An interactive pgplot based program to cut chop and generally stuff
-//around with sets of data.
+//Interactive editor for SAC observations.
 
 #include <PlotArea.h>
 #include <RFI.h>
@@ -23,11 +22,8 @@
 #include <sys/time.h>
 #include <math.h>
 #include <assert.h>
-
-extern "C" {
-#include <cpgplot.h>
-    int main(int argc, char *argv[]);
-}
+#include <limits>
+#include <vector>
 
 using namespace::std;
 
@@ -36,6 +32,7 @@ int _datalen = 0; //Length of the data set
 IntegPeriod *_undo = NULL; //The previous data set
 int _undolen = 0; //Length of the previous data set
 
+timegen_t _undoOffset = 0;
 timegen_t _timeoffset = 0; //Mapping between relative and absolute times
 
 
@@ -69,7 +66,6 @@ int main (int argc, char *argv[])
   }
   _data = tempdata;
   IntegPeriod::sort(_data, _datalen);
-  //delete[] tempdata;
   cout << "Loaded " << _datalen << " from " << argv[1] << endl;
 
   if (_data[0].timeStamp>2*86400000000ll) {
@@ -80,11 +76,7 @@ int main (int argc, char *argv[])
     }
   }
 
-  if (cpgbeg(0, "/XS", 2, 2) != 1)
-    exit(1);
-  cpgsvp(0.05,0.95,0.1,0.9);
   PlotArea::setPopulation(2);
-  cpgsch(1.2);
 
   help();
 
@@ -92,12 +84,13 @@ int main (int argc, char *argv[])
   timegen_t currend = _data[_datalen-1].timeStamp;
   while (true) {
     drawGraph(currstart, currend);
+    if (!PlotArea::update(string("sacedit - ") + argv[1])) return 1;
 
     //I've always wanted to use this prompt :-))
     cout << "input command: ";
     char line[1001];
     line[1000] = '\0';
-    cin.getline(line, 1000);
+    if (!cin.getline(line, 1000)) break;
     istringstream command(line);
     string instruction;
     command >> instruction;
@@ -260,7 +253,8 @@ int main (int argc, char *argv[])
 	    count++;
 	  }
       }
-      cout << "THE AVERAGE IS " << sum/count << endl;
+      if (count) cout << "THE AVERAGE IS " << sum/count << endl;
+      else cerr << "No observations in this time range\n";
 
     } else if (instruction=="clip" || instruction=="c") {
       //Clip all data > the specified threshold
@@ -280,7 +274,7 @@ int main (int argc, char *argv[])
       }
       //Reality check
       if (count==0) {
-	cerr << "All data would eb removed with those settings!!\n";
+	cerr << "All data would be removed with those settings!!\n";
         continue;
       }
       //Keep the data which is within the threshold
@@ -300,20 +294,20 @@ int main (int argc, char *argv[])
     } else if (instruction=="i" || instruction=="integrate"
 	       || instruction=="average") {
       //Apply the specified integration time
-      float inttime = 0.0;
-      command >> inttime;
-      if (command.fail() || isnan(inttime) || inttime<=0) {
-	cerr << "You must specify the threshold value!\n";
-	continue;
+      double seconds;
+      if (!(command >> seconds) || !isfinite(seconds) || seconds < 0.000001 ||
+          seconds*1000000 >= numeric_limits<timegen_t>::max()) {
+        cerr << "Enter an integration period of at least one microsecond.\n";
+        continue;
       }
-      timegen_t inttime2 = (timegen_t)(inttime*1000000);
-      //Save the current data
-      nextUndo();
       IntegPeriod *temp = NULL;
       int templen = 0;
-      //Do the integration
-      IntegPeriod::integrate(temp, templen, _data, _datalen, inttime2);
-      //Save the results
+      IntegPeriod::integrate(temp, templen, _data, _datalen, llround(seconds*1000000));
+      if (templen==0) {
+        cerr << "Integration produced no observations.\n";
+        continue;
+      }
+      nextUndo();
       _data = temp;
       _datalen = templen;
 
@@ -345,9 +339,6 @@ int main (int argc, char *argv[])
 	continue;
       }
 
-      //Save the current data
-      nextUndo();
-
       //Copy the current data
       IntegPeriod *temp = new IntegPeriod[_datalen];
       int templen = _datalen;
@@ -355,7 +346,17 @@ int main (int argc, char *argv[])
       //Flag the RFI affected data
       markOutliers(temp+first, count, sigma, 21);
       //Discard the flagged data
-      IntegPeriod::purgeFlagged(_data, _datalen, temp, templen);
+      IntegPeriod *filtered = NULL;
+      int kept = 0;
+      IntegPeriod::purgeFlagged(filtered, kept, temp, templen);
+      delete[] temp;
+      if (kept==0) {
+        cerr << "All observations would be removed.\n";
+        continue;
+      }
+      nextUndo();
+      _data = filtered;
+      _datalen = kept;
 
     } else if (instruction=="u" || instruction=="undo") {
       //A very important one..
@@ -364,6 +365,7 @@ int main (int argc, char *argv[])
 	delete[] _data;
 	_data = _undo;
 	_datalen = _undolen;
+        _timeoffset = _undoOffset;
 	_undo = NULL;
         _undolen = 0;
       } else {
@@ -372,14 +374,14 @@ int main (int argc, char *argv[])
     } else if (instruction=="abort") {
       //Get out of here
       cerr << "Bye!\n";
-      exit(0);
+      break;
     } else if (instruction=="x" || instruction=="q" || instruction=="exit"
 	       || instruction=="quit" || instruction=="bye") {
       //Get out of here
       //Write the data out
       cout << "Writing " << _datalen << " integration periods to \"data.out\".\n";
       writeData("data.out");
-      exit(0);
+      break;
     } else if (instruction=="w" || instruction=="write") {
       //Write data out with an optionally specified filename
       string fn;
@@ -417,7 +419,9 @@ int main (int argc, char *argv[])
     }
   }
 
-  return 0;
+  delete[] _data;
+  delete[] _undo;
+  return PlotArea::finishLive() ? 0 : 1;
 }
 
 
@@ -461,10 +465,11 @@ void drawGraph(timegen_t start, timegen_t end)
     if (_data[i].timeStamp>=start && _data[i].timeStamp<=end) count++;
   }
 
-  float p1[count];
-  float p2[count];
-  float pX[count];
-  float t[count];
+  if (count == 0) {
+    cerr << "No observations in this time range\n";
+    return;
+  }
+  vector<float> p1(count), p2(count), pX(count), t(count);
   float pmax = 0.0;
 
   count = 0;
@@ -484,14 +489,14 @@ void drawGraph(timegen_t start, timegen_t end)
   x->setTitle("(A) Radiometer Outputs");
   x->setAxisY("Power", pmax + pmax/20.0, 0.0, false);
   x->setAxisX("Time (Hours)", t[count-1], t[0], false);
-  x->plotLine(count, t, p1, 4);
-  x->plotLine(count, t, p2, 5);
+  x->plotLine(count, t.data(), p1.data(), 4);
+  x->plotLine(count, t.data(), p2.data(), 5);
 
   x = PlotArea::getPlotArea(1);
   x->setTitle("(B) Interferometer Output");
   x->setAxisY("Power", 0.0, 0.0, true);
   x->setAxisX("Time (Hours)", t[count-1], t[0], false);
-  x->plotLine(count, t, pX, 6);
+  x->plotLine(count, t.data(), pX.data(), 6);
 
 }
 
@@ -531,6 +536,7 @@ void nextUndo()
   if (_undo!=NULL && _undolen>0) delete[] _undo;
   _undo = _data;
   _undolen = _datalen;
+  _undoOffset = _timeoffset;
 }
 
 

@@ -16,38 +16,14 @@
 #include <Source.h>
 #include <iostream>
 #include <stdlib.h>
-#include <sstream>
+#include <string>
 #include <iomanip>
 #include <time.h>
 #include <sys/time.h>
 #include <math.h>
-#include <assert.h>
 #include <cstring>
 
-extern "C" {
-#include <cpgplot.h>
-    int main(int argc, char *argv[]);
-}
-
 using namespace::std;
-
-//Different ways we can output the graph.
-typedef enum displayT {
-  screen,
-  postscript,
-  png,
-  gif,
-  dump
-} displayT;
-
-displayT _display = screen; //Output device to display data to
-char *_savefile = NULL; //File to write any output graphs to (if not screen)
-
-bool _LST = false; //Recalculate all timestamps to a sidereal time?
-bool _rfi = true; //Should we perform RFI processing
-timegen_t _inttime = 60000000; //Default integration time if RFI processing
-float _sigma = 1.2; //How many std dev from mean is to be considered RFI
-float _noiselimit = 0; //How large can std dev be to mean else flag as RFI
 
 int _numsources = 0;
 Source **_sources = NULL;
@@ -74,41 +50,30 @@ int main (int argc, char *argv[])
   }
 
   ///GO THROUGH THE REST OF THE ARGUMENTS PARSING SOURCES
-  for (int i=2; i<argc-1; i++) {
+  string savefile;
+  for (int i=2; i<argc; i++) {
     if (strcmp(argv[i], "-s")==0) {
-      string arg = string(argv[i+1]);
+      if (++i>=argc) usage();
+      string arg = string(argv[i]);
       _sources[_numsources] = AstroPointSource::parseSource(arg);
       if (_sources[_numsources]==NULL) {
         exit(1);
       }
       _numsources++;
     } else if (strcmp(argv[i], "-O")==0) {
-      istringstream tmp(argv[i+1]);
-      string fname;
-      tmp >> fname;
-      if (fname.find(".png")!=string::npos || fname.find(".PNG")!=string::npos) {
-        _display = png;
-        cerr << "Will write PNG output to " << fname << endl;
-      } else if (fname.find(".ps")!=string::npos || fname.find(".PS")!=string::npos) {
-        _display = postscript;
-        cerr << "Will write postscript output to " << fname << endl;
-      } else if (fname.find(".gif")!=string::npos || fname.find(".GIF")!=string::npos) {
-        _display = gif;
-        cerr << "Will write GIF output to " << fname << endl;
-      } else if (fname.find(".xwd")!=string::npos || fname.find(".XWD")!=string::npos) {
-        _display = dump;
-        cerr << "Will write XWD output to " << fname << endl;
-      } else {usage();}
-        _savefile = argv[i+1];
-      i+=1;
+      if (++i>=argc || !*argv[i]) usage();
+      savefile = argv[i];
+    } else {
+      usage();
     }
   }
+  if (_numsources==0) usage();
 
   ///ALLOCATE THE MEMORY FOR OUR RESULT DATA
   const int numperiods = 8640; //Every 10s
   IntegPeriod *data = new IntegPeriod[numperiods];
   for (int i=0; i<numperiods; i++) {
-    data[i].timeStamp = (timegen_t)((i/float(numperiods-1))*86400000000.0);
+    data[i].timeStamp = i * 10000000LL;
     data[i].power1 = 0.0;
     data[i].power2 = 0.0;
     data[i].powerX = 0.0;
@@ -124,34 +89,8 @@ int main (int argc, char *argv[])
   ///WRITE THE OUTPUT FILE
   ofstream datfile("sim.out", ios::out|ios::binary);
   for (int i=0; i<numperiods; i++) datfile << data[i];
-  
-  //_savefile="/tmp/foo.png";
-  //_display=png;
-  ///FINALLY, GO AND DRAW THE GRAPHS
-  ostringstream out;
-  switch (_display) {
-  case screen:
-    out << "/XS";
-    break;
-  case postscript:
-    out << _savefile << "/CPS";
-    break;
-  case png:
-    out << _savefile << "/PNG";
-    break;
-  case dump:
-    out << _savefile << "/VWD";
-    break;
-  default:
-    assert(false);
-    break;
-  }
 
-  if (cpgbeg(0, out.str().c_str(), 1, 3) != 1)
-    exit(1);
-  cpgsvp(0.05,0.95,0.1,0.9);
   PlotArea::setPopulation(3);
-  cpgsch(1.2);
 
   float temp[numperiods];
   float timedata[numperiods];
@@ -189,10 +128,7 @@ int main (int argc, char *argv[])
   x->setAxisX("Time (Hours)", timedata[numperiods-1], timedata[0], false);
   x->plotPoints(numperiods, timedata, temp, 3);
 
-  //Close the pgplot device
-  cpgclos();
-
-  return 0;
+  return PlotArea::render(savefile, "", false, "sacsim") ? 0 : 1;
 }
 
 

@@ -15,6 +15,9 @@
 #include <IntegPeriod.h>
 #include <TimeCoord.h>
 #include <RFI.h>
+#include <algorithm>
+#include <cstdint>
+#include <endian.h>
 #include <sstream>
 #include <iostream>
 #include <string>
@@ -26,6 +29,7 @@
 IntegPeriod::IntegPeriod()
   :audioLen(0),
   rawAudio(0),
+  timeStamp(0),
   numBins(-1),
   input1Spec(0),
   input2Spec(0),
@@ -40,6 +44,12 @@ IntegPeriod::IntegPeriod()
   audio1(0),
   audio2(0)
 {
+}
+
+//Use the same deep copy for construction and assignment.
+IntegPeriod::IntegPeriod(const IntegPeriod &rhs) : IntegPeriod()
+{
+  *this = rhs;
 }
 
 
@@ -149,6 +159,7 @@ void IntegPeriod::keepOnly(bool cross, bool inputs, bool audio)
   if (!audio && rawAudio) {
     delete[] rawAudio;
     rawAudio = 0;
+    audioLen = 0;
   }
 }
 
@@ -311,7 +322,7 @@ istream &operator>>(istream& is, IntegPeriod& per)
 {
   int tempint;
   //Read how many bytes, though we don't use it here
-  is.read((char*)&tempint, sizeof(int));
+  if (!is.read((char*)&tempint, sizeof(int))) return is;
   //Read in the time stamp
   is.read((char*)&per.timeStamp, sizeof(long long));
   //Read in the powers
@@ -325,7 +336,7 @@ istream &operator>>(istream& is, IntegPeriod& per)
   is.read((char*)&per.numBins, sizeof(int));
   //Determine which frequency spectra were saved
   char tempchar;
-  is.read((char*)&tempchar, sizeof(char));
+  if (!is.read((char*)&tempchar, sizeof(char))) return is;
   if (tempchar=='R') per.RFI = true;
   else if (tempchar!=' ') {
     //cerr << "R:PARSE ERROR WHILE LOADING IntegPeriod (" << tempchar <<")\n";
@@ -363,10 +374,7 @@ istream &operator>>(istream& is, IntegPeriod& per)
     return is;
   }
   //Load those spectra which were saved
-  if (per.phaseSpec) delete[] per.phaseSpec;
-  if (per.crossSpec) delete[] per.crossSpec;
-  if (per.input1Spec) delete[] per.input1Spec;
-  if (per.input2Spec) delete[] per.input2Spec;
+  per.keepOnly(false, false, false);
   if (getP) {
     per.phaseSpec = new float[per.numBins];
     is.read((char*)per.phaseSpec, per.numBins*sizeof(float));
@@ -384,7 +392,7 @@ istream &operator>>(istream& is, IntegPeriod& per)
     is.read((char*)per.input2Spec, per.numBins*sizeof(float));
   }
   //Read length of audio which was saved
-  is.read((char*)&tempint, sizeof(int));
+  if (!is.read((char*)&tempint, sizeof(int))) return is;
   per.audioLen = tempint;
   if (tempint != 0) {
     per.rawAudio = new audio_t[2*tempint];
@@ -525,29 +533,25 @@ int IntegPeriod::operator==(long long tstamp)
 ///////////////////////////////////////////////////////////////////////
 int IntegPeriod::operator<=(long long tstamp)
 {
-  if (tstamp <= timeStamp) return 1;
-  else return 0;
+  return timeStamp <= tstamp;
 }
 
 ///////////////////////////////////////////////////////////////////////
 int IntegPeriod::operator>=(long long tstamp)
 {
-  if (tstamp >= timeStamp) return 1;
-  else return 0;
+  return timeStamp >= tstamp;
 }
 
 ///////////////////////////////////////////////////////////////////////
 int IntegPeriod::operator<(long long tstamp)
 {
-  if (tstamp < timeStamp) return 1;
-  else return 0;
+  return timeStamp < tstamp;
 }
 
 ///////////////////////////////////////////////////////////////////////
 int IntegPeriod::operator>(long long tstamp)
 {
-  if (tstamp > timeStamp) return 1;
-  else return 0;
+  return timeStamp > tstamp;
 }
 
 ///////////////////////////////////////////////////////////////////////
@@ -610,6 +614,7 @@ signed long long IntegPeriod::operator-(IntegPeriod &rhs)
 ///////////////////////////////////////////////////////////////////////
 void IntegPeriod::operator=(const IntegPeriod &rhs)
 {
+  if (this == &rhs) return;
   numBins = rhs.numBins;
   timeStamp = rhs.timeStamp;
   RFI = rhs.RFI;
@@ -682,15 +687,6 @@ bool IntegPeriod::loadraw(IntegPeriod *&data, int &count,
 
   SocketAddr server_addr = SocketAddr(IPaddress(server), port);
 
-  int listening_socket = socket(AF_INET,SOCK_STREAM,0);
-  if( listening_socket < 0 )
-    CurrentNetCallback::on_error("Socket creation error");
-
-  int value = 1;
-  if( setsockopt(listening_socket, SOL_SOCKET, SO_REUSEADDR,
-		 (char*)&value, sizeof(value)) < 0 )
-    CurrentNetCallback::on_error("setsockopt SO_REUSEADDR error");
-
   TCPstream dsrc;
   if (dsrc.rdbuf()->connect(server_addr)!=NULL) {
       dsrc.rdbuf()->set_blocking_io(true);
@@ -737,7 +733,7 @@ bool IntegPeriod::loadraw(IntegPeriod *&data, int &count,
       line[1000] = '\0';
       sock.getline(line, 1000);
       istringstream countstr(line);
-      countstr >> count;
+      if (!(countstr >> count)) return false;
 
       if (count<0 || count>10000000) {
 	  cerr << "Silly count returned by server (" << count << ")\n";
@@ -764,6 +760,8 @@ bool IntegPeriod::loadraw(IntegPeriod *&data, int &count,
 	  if (!sock.good()) {
 	      cerr << "ERROR reading from network\n";
 	      delete[] data;
+	      data = NULL;
+	      count = 0;
 	      return false;
 	  }
 	  if (i/float(count) >= nextprint) {
@@ -792,15 +790,6 @@ bool IntegPeriod::load(IntegPeriod *&data, int &count,
   bool res = false;
 
   SocketAddr server_addr = SocketAddr(IPaddress(server), port);
-
-  int listening_socket = socket(AF_INET,SOCK_STREAM,0);
-  if( listening_socket < 0 )
-    CurrentNetCallback::on_error("Socket creation error");
-
-  int value = 1;
-  if( setsockopt(listening_socket, SOL_SOCKET, SO_REUSEADDR,
-		 (char*)&value, sizeof(value)) < 0 )
-    CurrentNetCallback::on_error("setsockopt SO_REUSEADDR error");
 
   TCPstream dsrc;
   if (dsrc.rdbuf()->connect(server_addr)!=NULL) {
@@ -849,7 +838,7 @@ bool IntegPeriod::load(IntegPeriod *&data, int &count,
       line[1000] = '\0';
       sock.getline(line, 1000);
       istringstream countstr(line);
-      countstr >> count;
+      if (!(countstr >> count)) return false;
 
       if (count<0 || count>10000000) {
 	  cerr << "Silly count returned by server (" << count << ")\n";
@@ -879,6 +868,8 @@ bool IntegPeriod::load(IntegPeriod *&data, int &count,
 	  if (!sock.good()) {
 	      cerr << "ERROR reading from network\n";
 	      delete[] data;
+	      data = NULL;
+	      count = 0;
 	      return false;
 	  }
       }
@@ -924,6 +915,8 @@ bool IntegPeriod::load(IntegPeriod *&data, int &count, ifstream &infile, bool ke
     if (!infile.good() || infile.eof()) {
       if (count==0) {
 	cerr << "ERROR2 bad file stream given as argument\n";
+	delete[] data;
+	data = NULL;
 	return false;
       } else break;
     }
@@ -1022,57 +1015,42 @@ void IntegPeriod::sort(IntegPeriod *&data, int count)
 
 
 /////////////////////////////////////////////////////////////////
-//Erk.
+//Average sorted records, omitting any intervals with no usable data.
 void IntegPeriod::integrate(IntegPeriod *&res, int &reslen,
 			    IntegPeriod *data, int size,
 			    long long period, bool keeprfi)
 {
   res = NULL;
   reslen = 0;
-  long long epoch = data[0].timeStamp;
-  long long endepoch = data[size-1].timeStamp;
+  if (!data || size <= 0 || period <= 0) return;
 
-  //This is space inefficient if data is sparse wrt specified period
-  int num = (endepoch-epoch)/period + 2;
-  if (num<=0) return;
-
-  res = new IntegPeriod[num];
-
-  long long start, stop;
-  int counter = 0, i=0;
-  bool done = false;
-
-  //Represents the start and stop epochs of "this" integration period
-  start = epoch - (epoch%period);
-  stop = start+period;
-
-  while (i<size && start<endepoch && !done) {
+  long long first = data[0].timeStamp;
+  long long last = data[size-1].timeStamp;
+  if (last < first) return;
+  //Even sparse observations cannot produce more bins than input records.
+  res = new IntegPeriod[std::min<long long>(size, (last-first)/period + 2)];
+  long long start = first - first%period;
+  int i = 0;
+  while (i < size) {
     int numaccum = 0;
-    res[counter].timeStamp = start;
-    //Add in all the period that should be averaged together
-    for (;i<size&&!done&&epoch<=stop; i++) {
+    while (i < size && data[i].timeStamp <= start + period) {
       if (!data[i].RFI || keeprfi) {
-        res[counter] += data[i];
-	numaccum++;
+        res[reslen] += data[i];
+        numaccum++;
       }
-
-      if (i+1<size) {
-	epoch = data[i+1].timeStamp;
-      } else {
-	done=true;
-      }
+      i++;
     }
     if (numaccum>0) {
-      res[counter]/=numaccum;
-      //Only advance counter if there were some data
-      counter++;
+      res[reslen] /= numaccum;
+      res[reslen].timeStamp = start;
+      reslen++;
     }
-    //Advance to the next integration period
-    start += period;
-    stop  += period;
-    if (stop>endepoch) stop=endepoch;
+    if (i < size) {
+      //Skip gaps. A sample exactly on a boundary ends the preceding bin.
+      long long next = data[i].timeStamp - 1;
+      start = next - next%period;
+    }
   }
-  reslen = counter;
   if (reslen==0) {
     delete[] res;
     res = NULL;
@@ -1133,56 +1111,64 @@ void IntegPeriod::write(const IntegPeriod *data, int datlen,
 
 ////////////////////////////////////////////////////////////////////////
 //Write the given data to a WAVE audio file
-void IntegPeriod::writeWAVE(const IntegPeriod *data, int datlen,
-			    int samprate, string fname)
+bool IntegPeriod::writeWAVE(const IntegPeriod *data, int datlen,
+                            int samprate, string fname)
 {
-  unsigned long fsize, audiosize=0;
-  unsigned long tlong;
-  unsigned short tshort;
-
-  //We need to count how many audio samples we have all up
-  for (int i=0; i<datlen; i++) {
-    if (data[i].audioLen!=0) audiosize+=data[i].audioLen;
+  const uint16_t frameBytes = 2 * sizeof(audio_t);
+  if (samprate <= 0 || uint32_t(samprate) > UINT32_MAX / frameBytes) {
+    cerr << "Invalid sampling rate for WAVE output\n";
+    return false;
   }
-  audiosize = sizeof(audio_t)*2*audiosize;
-  fsize     = audiosize + 16 + 4 + 8;
 
-  //Open the output file for writing
-  ofstream datfile(fname.c_str(), ios::out | ios::binary);
-
-  //Write the RIFF header
-  datfile << "RIFF";
-  datfile.write((char*)&fsize, sizeof(unsigned long));
-  datfile << "WAVE";
-
-  //Output the FORMAT chunk
-  datfile << "fmt ";
-  tlong = 16; //Header size
-  datfile.write((char*)&tlong, sizeof(unsigned long));
-  tshort = 1; //Uncompressed
-  datfile.write((char*)&tshort, sizeof(unsigned short));
-  tshort = 2; //Stereo - two channels
-  datfile.write((char*)&tshort, sizeof(unsigned short));
-  datfile.write((char*)&samprate, sizeof(int)); //Sample rate
-  tlong = sizeof(audio_t)*2*samprate; //Bytes per second
-  datfile.write((char*)&tlong, sizeof(unsigned long));
-  tshort = sizeof(audio_t)*2; //Bytes per block
-  datfile.write((char*)&tshort, sizeof(unsigned short));
-  tshort = sizeof(audio_t)*8; //Bits per sample
-  datfile.write((char*)&tshort, sizeof(unsigned short));
-//  tshort = 0; //Extra header bytes
-//  datfile.write((char*)&tshort, sizeof(unsigned short));
-
-  //Output the DATA chunk
-  datfile << "data";
-  datfile.write((char*)&audiosize, sizeof(unsigned long));
+  //RIFF uses 32-bit chunk sizes, including on 64-bit hosts.
+  uint64_t audioBytes = 0;
   for (int i=0; i<datlen; i++) {
-    if (data[i].audioLen!=0) {
-      datfile.write((char*)data[i].rawAudio, sizeof(audio_t)*2*data[i].audioLen);
+    if (!data[i].rawAudio || data[i].audioLen <= 0) continue;
+    audioBytes += uint64_t(data[i].audioLen) * frameBytes;
+    if (audioBytes > UINT32_MAX - 36) {
+      cerr << "Recording exceeds the RIFF size limit\n";
+      return false;
     }
   }
+  if (!audioBytes) {
+    cerr << "No raw audio samples available for WAVE output\n";
+    return false;
+  }
 
-  datfile.close();
+  ofstream output(fname, ios::binary);
+  auto write16 = [&](uint16_t value) {
+    value = htole16(value);
+    output.write(reinterpret_cast<const char*>(&value), sizeof(value));
+  };
+  auto write32 = [&](uint32_t value) {
+    value = htole32(value);
+    output.write(reinterpret_cast<const char*>(&value), sizeof(value));
+  };
+
+  output << "RIFF";
+  write32(36 + audioBytes); //File size excluding RIFF tag and size field
+  output << "WAVEfmt ";
+  write32(16);
+  write16(1); //PCM
+  write16(2); //Stereo
+  write32(samprate);
+  write32(uint32_t(samprate) * frameBytes);
+  write16(frameBytes);
+  write16(8 * sizeof(audio_t));
+  output << "data";
+  write32(audioBytes);
+  for (int i=0; i<datlen; i++) {
+    if (!data[i].rawAudio || data[i].audioLen <= 0) continue;
+#if __BYTE_ORDER == __LITTLE_ENDIAN
+    output.write(reinterpret_cast<const char*>(data[i].rawAudio),
+                 std::streamsize(data[i].audioLen) * frameBytes);
+#else
+    for (int j=0; j<2*data[i].audioLen; j++) write16(data[i].rawAudio[j]);
+#endif
+  }
+  output.close();
+  if (!output) cerr << "Could not write " << fname << endl;
+  return bool(output);
 }
 
 
@@ -1270,7 +1256,7 @@ int IntegPeriod::purgeFlagged(IntegPeriod *&res, int &reslen,
   for (int i=0; i<datalen; i++) {
     if (!data[i].RFI) reslen++;
   }
-  if (reslen==0) return 0;
+  if (reslen==0) return datalen;
   //Then go through and copy those ones over
   res = new IntegPeriod[reslen];
   int j=0;
@@ -1287,6 +1273,7 @@ int IntegPeriod::purgeFlagged(IntegPeriod *&res, int &reslen,
 ////////////////////////////////////////////////////////////////////////
 void IntegPeriod::normalise(IntegPeriod *&data, int count)
 {
+  if (!data || count <= 0) return;
   float max1=data[0].power1;
   float max2=data[0].power2;
   for (int i=0; i<count; i++) {
@@ -1295,8 +1282,8 @@ void IntegPeriod::normalise(IntegPeriod *&data, int count)
   }
 
   for (int i=0; i<count; i++) {
-    data[i].power1/=max1;
-    data[i].power2/=max2;
+    if (max1 != 0) data[i].power1/=max1;
+    if (max2 != 0) data[i].power2/=max2;
     //data[i].powerX/=
     //data[i].amplitude/=
   }

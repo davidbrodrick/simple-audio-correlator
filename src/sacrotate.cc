@@ -17,30 +17,15 @@
 #include <TimeCoord.h>
 #include <iostream>
 #include <stdlib.h>
-#include <sstream>
+#include <string>
+#include <vector>
 #include <iomanip>
 #include <time.h>
 #include <sys/time.h>
 #include <math.h>
-#include <assert.h>
-
-extern "C" {
-#include <cpgplot.h>
-    int main(int argc, char *argv[]);
-}
 
 using namespace::std;
 
-//Different ways we can output the graph.
-typedef enum displayT {
-  screen,
-  postscript,
-  png,
-  dump
-} displayT;
-
-displayT _display = screen; //Output device to display data to
-char *_savefile = NULL; //File to write any output graphs to (if not screen)
 IntegPeriod *_data = NULL;
 int _numData = 0; //Number of data points
 Site *_site = NULL; //Info about receiving station
@@ -56,7 +41,7 @@ void writeASCII(IntegPeriod *data, int datlen, char *fname);
 /////////////////////////////////////////////////////////////////
 int main (int argc, char *argv[])
 {
-  if (argc<10) {
+  if (argc!=10) {
     usage();
     exit(1);
   }
@@ -94,33 +79,9 @@ int main (int argc, char *argv[])
     exit(1);
   }
 
-  ostringstream out;
-  switch (_display) {
-  case screen:
-    out << "/XS";
-    break;
-  case postscript:
-    out << _savefile << "/CPS";
-    break;
-  case png:
-    out << _savefile << "/PNG";
-    break;
-  case dump:
-    out << _savefile << "/VWD";
-    break;
-  default:
-    assert(false);
-    break;
-  }
-
-  if (cpgbeg(0, out.str().c_str(), 1, 3) != 1)
-    exit(1);
-  cpgsvp(0.05,0.95,0.1,0.9);
   PlotArea::setPopulation(3);
-  cpgsch(1.2);
 
-  float temp[_numData];
-  float timedata[_numData];
+  vector<float> temp(_numData), timedata(_numData);
   for (int i=0; i<_numData;i++) {
     temp[i] = _data[i].phase;
     timedata[i] = _data[i].timeStamp/float(3600000000.0);
@@ -129,9 +90,9 @@ int main (int argc, char *argv[])
   x->setTitle("Observed Phases");
   x->setAxisY("Phase", PI, -PI, false);
   x->setAxisX("Time (Hours)", timedata[_numData-1], timedata[0], false);
-  x->plotPoints(_numData, timedata, temp, 4);
+  x->plotPoints(_numData, timedata.data(), temp.data(), 4);
 
-  float phasebuf[_numData];
+  vector<float> phasebuf(_numData);
   for (int i=0; i<_numData; i++) {
     //Get the sidereal time for this data point
     timegen_t lst = _data[i].timeStamp;
@@ -154,7 +115,7 @@ int main (int argc, char *argv[])
   x->setTitle("Modelled Phases");
   x->setAxisY("Phase", PI, -PI, false);
   x->setAxisX("Time (Hours)", timedata[_numData-1], timedata[0], false);
-  x->plotPoints(_numData, timedata, phasebuf, 10);
+  x->plotPoints(_numData, timedata.data(), phasebuf.data(), 10);
 
   for (int i=0; i<_numData;i++) {
     temp[i] = _data[i].phase;
@@ -163,12 +124,10 @@ int main (int argc, char *argv[])
   x->setTitle("Result");
   x->setAxisY("Phase", PI, -PI, false);
   x->setAxisX("Time (Hours)", timedata[_numData-1], timedata[0], false);
-  x->plotPoints(_numData, timedata, temp, 10);
+  x->plotPoints(_numData, timedata.data(), temp.data(), 10);
 
-  //Close the pgplot device
-  cpgclos();
-
-  return 0;
+  delete[] _data;
+  return PlotArea::render("", "", false, "sacrotate") ? 0 : 1;
 }
 
 

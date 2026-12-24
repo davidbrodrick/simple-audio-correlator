@@ -7,8 +7,11 @@ CCOPTS  = -g -pthread -DREENTRANT -Wall -D_POSIX_REENTRANT_FUNCTIONS -Wno-write-
 CC	= g++ ${INCLUDE} ${CCOPTS}
 LIB	= g++
 LIBFLAGS= -g -lstdc++ -lpthread -DREENTRANT -pthread -D_POSIX_REENTRANT_FUNCTIONS
-XLIBFLAGS = -lstdc++ -lX11 -lcpgplot -lpgplot -lpng \
-            -L/usr/X11R6/lib/ -L/usr/lib
+# The Chapman routine is called from C++ as atm8_chapman__.
+ifeq ($(origin FC),default)
+FC = gfortran
+endif
+FFLAGS ?= -g
 
 all:	sac sacmon sacmkwav saciq sacrt sacedit sacforward sacmerge \
 	sacrotate sacsim sacmodel sacriometer
@@ -18,13 +21,29 @@ SACOBJS	= sac.o ConfigFile.o AudioSource.o Processor.o StoreMaster.o \
 	  TCPstream.o Buf.o TimeCoord.o DataForwarder.o
 	  
 sac:	$(SACOBJS)           	
-	$(LIB) -o sac $(SACOBJS) $(LIBFLAGS)
+	$(LIB) -o sac $(SACOBJS) $(LIBFLAGS) -lasound
+
+.PHONY: all clean test test-capture test-plots test-data
+test: test-capture test-data test-plots
+
+test-data: test_data sacmerge sacmkwav
+	./test_data
+	python3 tests/test_tools.py
+
+test_data: tests/test_data.cc IntegPeriod.o RFI.o TimeCoord.o TCPstream.o
+	$(CC) -o $@ $^ $(LIBFLAGS)
+
+test-capture: sac
+	python3 tests/test_capture.py
+
+test-plots: sacmon saciq sacsim sacrt sacedit
+	python3 tests/test_plots.py
+	python3 tests/test_live_plots.py
 
 SACMONOBJS = sacmon.o IntegPeriod.o RFI.o TCPstream.o PlotArea.o \
-	     TimeCoord.o SACUtil.o
-#I think pgplot requires the Fortran linker
+	     TimeCoord.o
 sacmon: $(SACMONOBJS)
-	$(LIB) -o sacmon $(SACMONOBJS) $(XLIBFLAGS)
+	$(LIB) -o sacmon $(SACMONOBJS) $(LIBFLAGS)
 
 SACMKWAVOBJS = sacmkwav.o IntegPeriod.o TimeCoord.o TCPstream.o RFI.o
 sacmkwav: $(SACMKWAVOBJS)
@@ -33,33 +52,33 @@ sacmkwav: $(SACMKWAVOBJS)
 SACRIOOBJS = sacriometer.o IntegPeriod.o TimeCoord.o RFI.o PlotArea.o \
 	     SolarFlare.o chapman.o TCPstream.o
 sacriometer: $(SACRIOOBJS)
-	$(LIB) -o sacriometer $(SACRIOOBJS) $(XLIBFLAGS)
+	$(LIB) -o sacriometer $(SACRIOOBJS) $(LIBFLAGS)
 
 SACIQOBJS = saciq.o IntegPeriod.o TimeCoord.o TCPstream.o PlotArea.o RFI.o
 saciq: $(SACIQOBJS)
-	$(LIB) -o saciq $(SACIQOBJS) $(LIBFLAGS) $(XLIBFLAGS)
+	$(LIB) -o saciq $(SACIQOBJS) $(LIBFLAGS)
 
 SACRTOBJS = sacrt.o IntegPeriod.o TimeCoord.o TCPstream.o PlotArea.o RFI.o
 sacrt: $(SACRTOBJS)
-	$(LIB) -o sacrt $(SACRTOBJS) $(LIBFLAGS) $(XLIBFLAGS)
+	$(LIB) -o sacrt $(SACRTOBJS) $(LIBFLAGS)
 
 SACEDITOBJS = sacedit.o IntegPeriod.o TimeCoord.o PlotArea.o RFI.o TCPstream.o
 sacedit: $(SACEDITOBJS)
-	$(LIB) -o sacedit $(SACEDITOBJS) $(LIBFLAGS) $(XLIBFLAGS)
+	$(LIB) -o sacedit $(SACEDITOBJS) $(LIBFLAGS)
 
 SACMERGEOBJS = sacmerge.o IntegPeriod.o TimeCoord.o RFI.o TCPstream.o
 sacmerge: $(SACMERGEOBJS)
-	$(LIB) -o sacmerge $(SACMERGEOBJS) $(LIBFLAGS) $(XLIBFLAGS)
+	$(LIB) -o sacmerge $(SACMERGEOBJS) $(LIBFLAGS)
 
 SACMODOBJS = sacmodel.o IntegPeriod.o TimeCoord.o TCPstream.o PlotArea.o RFI.o \
 	     Site.o Antenna.o Source.o
 sacmodel: $(SACMODOBJS)
-	$(LIB) -o sacmodel $(SACMODOBJS) $(LIBFLAGS) $(XLIBFLAGS)
+	$(LIB) -o sacmodel $(SACMODOBJS) $(LIBFLAGS)
 
 SACROTOBJS = sacrotate.o IntegPeriod.o TimeCoord.o TCPstream.o PlotArea.o \
 	RFI.o Source.o Site.o Antenna.o
 sacrotate: $(SACROTOBJS)
-	$(LIB) -o sacrotate $(SACROTOBJS) $(LIBFLAGS) $(XLIBFLAGS)
+	$(LIB) -o sacrotate $(SACROTOBJS) $(LIBFLAGS)
 
 SACFORWARDOBJS = sacforward.o IntegPeriod.o TimeCoord.o TCPstream.o \
 	         DataForwarder.o RFI.o ThreadedObject.o
@@ -69,7 +88,7 @@ sacforward: $(SACFORWARDOBJS)
 SACSIMOBJS = sacsim.o IntegPeriod.o TimeCoord.o TCPstream.o PlotArea.o RFI.o \
 	     Source.o Site.o Antenna.o
 sacsim: $(SACSIMOBJS)
-	$(LIB) -o sacsim $(SACSIMOBJS) $(LIBFLAGS) $(XLIBFLAGS)
+	$(LIB) -o sacsim $(SACSIMOBJS) $(LIBFLAGS)
 
 sacsim.o: src/sacsim.cc Makefile include/IntegPeriod.h include/TimeCoord.h include/PlotArea.h include/Source.h include/Antenna.h include/Site.h
 	$(CC) -c src/sacsim.cc
@@ -77,7 +96,7 @@ sacsim.o: src/sacsim.cc Makefile include/IntegPeriod.h include/TimeCoord.h inclu
 sacforward.o: src/sacforward.cc Makefile include/IntegPeriod.h include/TimeCoord.h include/DataForwarder.h include/TCPstream.h
 	$(CC) -c src/sacforward.cc
 
-sacmerge.o: src/sacmerge.cc Makefile include/IntegPeriod.h include/TimeCoord.h include/PlotArea.h include/RFI.h
+sacmerge.o: src/sacmerge.cc Makefile include/IntegPeriod.h include/TimeCoord.h include/RFI.h
 	$(CC) -c src/sacmerge.cc
 
 sacriometer.o: src/sacriometer.cc Makefile include/IntegPeriod.h include/TimeCoord.h include/PlotArea.h include/RFI.h include/SolarFlare.h
@@ -92,10 +111,10 @@ sacedit.o: src/sacedit.cc Makefile include/IntegPeriod.h include/TimeCoord.h inc
 sacmodel.o: src/sacmodel.cc Makefile include/IntegPeriod.h include/TCPstream.h include/RFI.h include/PlotArea.h include/TimeCoord.h include/Site.h include/Antenna.h
 	$(CC) -c src/sacmodel.cc
 
-sacmon.o: src/sacmon.cc Makefile include/IntegPeriod.h include/TCPstream.h include/RFI.h include/PlotArea.h include/TimeCoord.h include/SACUtil.h
+sacmon.o: src/sacmon.cc Makefile include/ObservationRequest.h include/IntegPeriod.h include/TCPstream.h include/RFI.h include/PlotArea.h include/TimeCoord.h
 	$(CC) -c src/sacmon.cc
 
-sacmkwav.o: src/sacmkwav.cc Makefile include/IntegPeriod.h include/TimeCoord.h
+sacmkwav.o: src/sacmkwav.cc Makefile include/ObservationRequest.h include/IntegPeriod.h include/TimeCoord.h
 	$(CC) -c src/sacmkwav.cc
 
 saciq.o: src/saciq.cc Makefile include/IntegPeriod.h include/PlotArea.h include/TimeCoord.h
@@ -110,13 +129,10 @@ sac.o: src/sac.cc Makefile include/Buf.h include/AudioSource.h include/Processor
 Buf.o: src/Buf.cc Makefile include/Buf.h include/IntegPeriod.h
 	$(CC) -c src/Buf.cc
         
-SACUtil.o: src/SACUtil.cc Makefile include/SACUtil.h 
-	$(CC) -c src/SACUtil.cc
-
 IntegPeriod.o: src/IntegPeriod.cc Makefile include/IntegPeriod.h include/RFI.h include/TimeCoord.h
 	$(CC) -c src/IntegPeriod.cc
         
-AudioSource.o: src/AudioSource.cc Makefile include/AudioSource.h include/Buf.h include/ThreadedObject.h include/IntegPeriod.h
+AudioSource.o: src/AudioSource.cc Makefile include/AudioSource.h include/Buf.h include/ThreadedObject.h include/IntegPeriod.h include/TimeCoord.h
 	$(CC) -c src/AudioSource.cc
         
 ThreadedObject.o: src/ThreadedObject.cc Makefile include/ThreadedObject.h
@@ -165,9 +181,9 @@ SolarFlare.o: src/SolarFlare.cc Makefile include/SolarFlare.h include/TimeCoord.
 	$(CC) -c src/SolarFlare.cc
 
 chapman.o: src/chapman.for Makefile
-	f77 -g -c src/chapman.for
+	$(FC) $(FFLAGS) -fsecond-underscore -c src/chapman.for
         
+# Observation data and exports may be the user's only copies.
 clean:
-	rm -f sac sacmon sacmkwav saciq sacxray sacrt sacmodel sacmerge \
-	      sacedit sacsim *.o core *~ data.out data.wav data.txt nohup.out \
-	      complex.out complex.txt sacriometer sacforward sacrotate
+	rm -f sac sacmon sacmkwav saciq sacrt sacmodel sacmerge sacedit \
+	      sacsim sacriometer sacforward sacrotate test_data *.o

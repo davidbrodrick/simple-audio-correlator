@@ -55,6 +55,7 @@ typedef enum windowing_mode {
 class IntegPeriod {
 public:
   IntegPeriod();
+  IntegPeriod(const IntegPeriod &rhs);
   //Destructor frees all subdata if they exist
   ~IntegPeriod();
 
@@ -144,7 +145,7 @@ public:
   static void writeASCII(const IntegPeriod *data, int count,
 			 const char *fname);
   //Write any audio data out in a WAVE file format
-  static void writeWAVE(const IntegPeriod *data, int count,
+  static bool writeWAVE(const IntegPeriod *data, int count,
 			int samprate, string fname);
 
   //Scale both inputs to the scale of power1 of the reference

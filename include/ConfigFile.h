@@ -11,7 +11,6 @@
 #define _CONFIGFILE_HDR_
 
 #include <string>
-#include <sstream>
 #include <fstream>
 
 using namespace::std;
@@ -27,7 +26,7 @@ private:
   bool itsDoRealTime;
   //Audio integration time (ms) for realtime processor
   int itsIntegTime;
-  //The audio device file to use for capture of raw data
+  //ALSA capture PCM name
   string itsAudioDev;
   //Sampling rate to use for raw data capture
   int itsSampRate;
@@ -57,18 +56,7 @@ private:
   float itsGain1;
   //Gain of the second sound card channel
   float itsGain2;
-  //Handle to the file we are parsing.
-  ifstream itsFile;
-  //Record of how many raw lines we have read from the file
-  int itsLineNum;  
-
-  //Return the next meaningful line from the file. This strips
-  //comments and blank lines and substitues macro values.
-  istringstream *nextLine();
-
-  //Parses each line from the file and uses the info to specify
-  //values for the appropriate fields.
-  void parseFile();
+  void parseFile(ifstream &file);
 
 public:
   //Load and parse the specified file
@@ -87,8 +75,9 @@ public:
   //Should really set this up to support multiple sound cards...
   inline string getAudioDev() {return itsAudioDev;}
 
-  //Return the sampling rate specified by the file
+  //Requested rate at startup, actual rate once ALSA is configured
   inline int getSampRate() {return itsSampRate;}
+  inline void setSampRate(int rate) {itsSampRate = rate;}
 
   //Return the base directory for the main data store
   inline string getStoreDir() {return itsStoreDir;}

@@ -64,7 +64,7 @@ Source *Source::parseSource(string &str)
   //Check the declination is properly understood
   if (l.fail() ||
       radec.c1<0.0 || radec.c1>24.0 ||
-      radec.c2<-90.0 || radec.c1>90.0) {
+      radec.c2<-90.0 || radec.c2>90.0) {
     cerr << "\nPARSE ERROR reading \"" << str << "\":\n";
     cerr << "Expect: \"RA Dec Flux\" one source per line\n";
     cerr << "RA is in decimal hours, between 0.0 and 24.0\n";

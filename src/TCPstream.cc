@@ -323,7 +323,12 @@ TCPbuf* TCPbuf::connect(const SocketAddr target_address)
   if( is_open() )
     return 0;				// already connected
 
-  if( has_failed(socket_handle = socket(AF_INET,SOCK_STREAM,0)) )
+  // Plotting subprocesses must not keep a client connection alive.
+  int type = SOCK_STREAM;
+#ifdef SOCK_CLOEXEC
+  type |= SOCK_CLOEXEC;
+#endif
+  if( has_failed(socket_handle = socket(AF_INET,type,0)) )
     return 0;
 
 //  set_blocking_io(false);

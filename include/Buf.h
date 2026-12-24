@@ -31,6 +31,8 @@ template <class T> class Buf {
 public:
   //Initialises mutex and some other stuff
   Buf(int capacity=1);
+  Buf(const Buf&) = delete;
+  Buf& operator=(const Buf&) = delete;
   virtual ~Buf();
 
   //Return the maximum size of our buffer
@@ -82,8 +84,7 @@ protected:
   int itsHead, itsTail;
 
   pthread_mutex_t itsLock;
-  //Mutex and condition used by wait4Epoch
-  pthread_mutex_t itsWaitMutex;
+  // The same mutex protects the epoch and the wait predicate.
   pthread_cond_t  itsWaitCond;
 
 };

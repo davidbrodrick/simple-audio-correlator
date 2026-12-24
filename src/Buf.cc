@@ -26,7 +26,6 @@ Buf<T>::Buf(int size)
   assert(itsCapacity>0);
 
   pthread_mutex_init(&itsLock,NULL);
-  pthread_mutex_init(&itsWaitMutex, NULL);
   pthread_cond_init(&itsWaitCond, NULL);
   itsBuffer = new T[itsCapacity];
 }
@@ -38,8 +37,8 @@ template <class T>
 Buf<T>::~Buf()
 {
   pthread_mutex_destroy(&itsLock);
-  pthread_mutex_destroy(&itsWaitMutex);
   pthread_cond_destroy(&itsWaitCond);
+  delete[] itsBuffer;
 }
 
 
@@ -67,11 +66,9 @@ void Buf<T>::put(T data)
   }
 
   itsEpoch++;
-  Unlock();
   //Alert waiting threads that new data is available
-  pthread_mutex_lock(&itsWaitMutex);
   pthread_cond_broadcast(&itsWaitCond);
-  pthread_mutex_unlock(&itsWaitMutex);
+  Unlock();
 }
 
 
@@ -80,8 +77,7 @@ void Buf<T>::put(T data)
 template <class T>
 T Buf<T>::get(int &epoch)
 {
-  T res = 0; //Hack initialisation to prevent compiler warning
-             //Only works with current template types. Not general.
+  T res{};
   Lock();
 
   //If epoch is -1 we return our latest data
@@ -116,7 +112,10 @@ int Buf<T>::getSize()
 template <class T>
 int Buf<T>::getEntries()
 {
-  return itsCount;
+  Lock();
+  int count = itsCount;
+  Unlock();
+  return count;
 }
 
 
@@ -169,14 +168,8 @@ template <class T>
 void Buf<T>::wait4Epoch(int epoch)
 {
   Lock();
-  pthread_mutex_lock(&itsWaitMutex);
-  while(epoch>itsEpoch) {
-    Unlock();
-    //Condition is signalled everytime new data is added
-    pthread_cond_wait(&itsWaitCond,&itsWaitMutex);
-    Lock();
-  }
-  pthread_mutex_unlock(&itsWaitMutex);
+  while(epoch>itsEpoch)
+    pthread_cond_wait(&itsWaitCond, &itsLock);
   Unlock();
 }
 
@@ -188,7 +181,7 @@ int Buf<T>::epoch2index(int epoch)
 {
   int res;
 
-  if (epoch>itsEpoch||epoch<itsEpoch-itsCount||epoch==-1) {
+  if (epoch>itsEpoch || epoch<=itsEpoch-itsCount || epoch<0) {
     res = -1;
   } else {
     //diff is how far back to go from our latest data

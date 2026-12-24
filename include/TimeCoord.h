@@ -125,6 +125,7 @@ inline timeLST_t Abs2LST(timeAbs_t tm, angle_t loc_long)
   timeLST_t t = Abs2GMST(tm);
   t += (timeLST_t)((86400000000.0)*(loc_long/(2*PI)));
   t = t%86400000000ll;
+  if (t < 0) t += 86400000000ll;
   return t;
 }
 //Convert Absolute time and Location to Local Mean Sidereal Time (LMST)
